@@ -6,6 +6,6 @@
 export const OPERATOR = 'LiqFlow LLC, a Florida limited liability company';
 export const OPERATOR_KIND = 'a one-person company';
 export const CONTACT_EMAIL = 'support@liqflow.app';
-export const LEGAL_UPDATED = '6 October 2026';
+export const LEGAL_UPDATED = '25 November 2026';
 // Matches nginx's logrotate setting for this site (daily, 14 kept).
 export const ACCESS_LOG_DAYS = 14;

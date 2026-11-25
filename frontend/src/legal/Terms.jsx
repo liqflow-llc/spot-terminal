@@ -34,6 +34,16 @@ export default function Terms() {
           You may not use the Service if you are subject to sanctions, or located in or a resident
           of a country or region under comprehensive sanctions.
         </p>
+        <p>
+          Other sites under LiqFlow LLC:{' '}
+          <a href="https://liqflow.app">LiqFlow</a> (liqflow.app), Hyperliquid market analytics;{' '}
+          <a href="https://freebankmoney.com">Free Bank Money</a> (freebankmoney.com), a US bank
+          bonus comparison site;{' '}
+          <a href="https://w2w.chat">W2W Chat</a> (w2w.chat), wallet-to-wallet messaging; and{' '}
+          <a href="https://skirmish.cc">Skirmish</a> (skirmish.cc), a browser 3D arena shooter.{' '}
+          <a href="https://pinpoint.flights">Pinpoint Flights</a> (pinpoint.flights), flight search
+          and booking, is under a separate company, Pinpoint Flights LLC.
+        </p>
 
         <h2>2. What {BRAND} is &mdash; and what it is not</h2>
         <p>
