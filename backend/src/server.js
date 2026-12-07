@@ -1135,6 +1135,11 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
 const DEFAULT_DESCRIPTION = 'Trade Solana tokens on on-chain order books with zero trading fees. Limit orders pay out to your wallet automatically; market orders get the best price across Solana.';
 const PAGE_TITLES = { '/account': 'Account', '/terms': 'Terms of Service', '/privacy': 'Privacy Policy' };
+const PAGE_DESCRIPTIONS = {
+    '/account': 'Manage your connected Solana wallet, automatic payout accounts, refundable setup deposit, order history, and tax exports on SpotTerminal.',
+    '/terms': 'Terms of Service for SpotTerminal, covering non-custodial Solana order book trading on Manifest, automatic payouts, refundable setup deposits, fees, and limitation of liability.',
+    '/privacy': 'Privacy Policy for SpotTerminal. No accounts, no email addresses, no cookies, and no advertising or cross-site tracking.',
+};
 // Pages search engines shouldn't list: personal (account) or a redirect (old orderbook links).
 const NOINDEX = new Set(['/account', '/orderbook']);
 const siteOrigin = (req) => config.publicUrl || `https://${req.get('host')}`;
@@ -1151,7 +1156,6 @@ app.get('/robots.txt', (req, res) => {
         'User-agent: *',
         'Allow: /',
         'Disallow: /api/',
-        'Disallow: /account',
         '',
         `Sitemap: ${siteOrigin(req)}/sitemap.xml`,
         '',
@@ -1186,8 +1190,14 @@ app.get('/sitemap.xml', (req, res) => {
 });
 const escapeHtml = (v) => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function pageMeta(req) {
+function pageMeta(req, { found = true } = {}) {
     const brand = config.brand;
+    if (!found) {
+        return {
+            title: `Page not found · ${brand}`,
+            description: `The page you requested could not be found on ${brand}.`,
+        };
+    }
     const m = req.path.match(/^\/trade\/([1-9A-HJ-NP-Za-km-z]{32,44})$/);
     const s = m && markets.summary(m[1]);
     if (s) {
@@ -1208,7 +1218,10 @@ function pageMeta(req) {
         };
     }
     const page = PAGE_TITLES[req.path];
-    return { title: page ? `${page} · ${brand}` : `${brand} · Solana order books`, description: DEFAULT_DESCRIPTION };
+    return {
+        title: page ? `${page} · ${brand}` : `${brand} · Solana order books`,
+        description: PAGE_DESCRIPTIONS[req.path] || DEFAULT_DESCRIPTION,
+    };
 }
 
 function formatNumber(n) {
@@ -1252,22 +1265,54 @@ function seoBody(req) {
             + `<p>${escapeHtml(DEFAULT_DESCRIPTION)}</p>`
             + marketLinks(findableMarkets(60), 'Most active markets') + '</article>';
     }
+    if (req.path === '/terms') {
+        const brand = escapeHtml(config.brand);
+        return `<article style="${SEO_HIDDEN}">`
+            + `<h1>Terms of Service</h1>`
+            + `<p>${brand} is operated by LiqFlow LLC, a Florida limited liability company. These Terms govern your use of ${brand} and its API.</p>`
+            + `<h2>Non-custodial order book interface</h2>`
+            + `<p>${brand} shows public on-chain order books and prepares transactions for your own Solana wallet to sign. Orders are placed on Manifest, an independent on-chain order book program on Solana. ${brand} never takes custody of your funds, is not an exchange or broker, and provides no financial, trading, legal, or tax advice.</p>`
+            + `<h2>Automatic payouts, setup deposit, and fees</h2>`
+            + `<p>When you place a limit order, your wallet signs a payout transaction that can only move proceeds to your own wallet; the keeper submits it on a best-effort basis when the order fills, and you can always withdraw directly from Manifest. Your first order funds refundable Solana network rent for payout accounts controlled by your wallet. ${brand} charges zero trading fees; you pay Solana network fees and rent.</p>`
+            + `<h2>Risks, warranties, and liability</h2>`
+            + `<p>Digital asset trading carries substantial risk of loss and tokens are not vetted. The Service is provided as is with no warranty, liability is limited to US$100 to the fullest extent permitted by law, and these Terms are governed by the laws of Florida, USA. Contact: <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
+            + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
+            + `<p><a href="/privacy">Privacy Policy</a> · <a href="/">All Solana order books</a></p>`
+            + `</article>`;
+    }
+    if (req.path === '/privacy') {
+        const brand = escapeHtml(config.brand);
+        return `<article style="${SEO_HIDDEN}">`
+            + `<h1>Privacy Policy</h1>`
+            + `<p>${brand} is operated by LiqFlow LLC, a Florida limited liability company. There are no accounts, no email addresses, and no cookies. Nothing is sold or shared for advertising.</p>`
+            + `<h2>What is collected</h2>`
+            + `<p>When you connect a wallet, your public Solana wallet address is used to show balances, orders, and payout accounts and to prepare transactions for you to sign. When you place, cancel, or settle an order, the server stores the order details, signed payout transaction, payout account references, and fill history used for your tax reports. Optional push notifications store your browser push endpoint until you turn notifications off. Standard web server access logs are kept for 14 days, and cookieless aggregate visit counts are collected via Cloudflare Web Analytics and Plausible Analytics.</p>`
+            + `<h2>Your rights and security</h2>`
+            + `<p>Private keys and seed phrases never reach ${brand}. Browser localStorage is used only for wallet reconnection, starred markets, theme, quote filter, and TradingView chart preferences. For privacy requests or deletion of off-chain wallet records once open orders are closed, email <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
+            + `<p><a href="/terms">Terms of Service</a> · <a href="/">All Solana order books</a></p>`
+            + `</article>`;
+    }
     return '';
 }
 
+function isNoindexPath(req, found) {
+    return !found || NOINDEX.has(req.path) || isPairId(req.path.slice('/trade/'.length));
+}
+
 function renderIndex(html, req, { found = true } = {}) {
-    const { title, description } = pageMeta(req);
+    const { title, description } = pageMeta(req, { found });
     const origin = siteOrigin(req);
     const url = `${origin}${req.path === '/' ? '' : req.path}`;
     const image = `${origin}/og.png`;
+    const noindex = isNoindexPath(req, found);
     const tags = [
         `<meta name="description" content="${escapeHtml(description)}" />`,
-        `<link rel="canonical" href="${escapeHtml(url)}" />`,
+        ...(found ? [`<link rel="canonical" href="${escapeHtml(url)}" />`] : []),
         `<meta property="og:type" content="website" />`,
         `<meta property="og:site_name" content="${escapeHtml(config.brand)}" />`,
         `<meta property="og:title" content="${escapeHtml(title)}" />`,
         `<meta property="og:description" content="${escapeHtml(description)}" />`,
-        `<meta property="og:url" content="${escapeHtml(url)}" />`,
+        ...(found ? [`<meta property="og:url" content="${escapeHtml(url)}" />`] : []),
         `<meta property="og:image" content="${escapeHtml(image)}" />`,
         `<meta property="og:image:width" content="1200" />`,
         `<meta property="og:image:height" content="630" />`,
@@ -1275,9 +1320,9 @@ function renderIndex(html, req, { found = true } = {}) {
         `<meta name="twitter:title" content="${escapeHtml(title)}" />`,
         `<meta name="twitter:description" content="${escapeHtml(description)}" />`,
         `<meta name="twitter:image" content="${escapeHtml(image)}" />`,
-        ...(!found || NOINDEX.has(req.path) || isPairId(req.path.slice('/trade/'.length)) ? ['<meta name="robots" content="noindex" />'] : []),
+        ...(noindex ? ['<meta name="robots" content="noindex" />'] : []),
         // What the site is, for search results (schema.org).
-        ...(req.path === '/' ? [`<script type="application/ld+json">${JSON.stringify({
+        ...(found && req.path === '/' ? [`<script type="application/ld+json">${JSON.stringify({
             '@context': 'https://schema.org',
             '@type': 'WebApplication',
             name: config.brand,
@@ -1289,11 +1334,13 @@ function renderIndex(html, req, { found = true } = {}) {
             publisher: { '@type': 'Organization', name: 'LiqFlow LLC', email: 'support@liqflow.app' },
         }).replace(/</g, '\\u003c')}</script>`] : []),
     ].join('\n    ');
-    const body = found ? seoBody(req) : '';
+    const body = found
+        ? seoBody(req)
+        : `<article style="${SEO_HIDDEN}"><h1>Page not found</h1><p>This page does not exist on ${escapeHtml(config.brand)}.</p><p><a href="/">All Solana order books</a></p></article>`;
     return html
-        .replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(title)}</title>`)
-        .replace(/<meta name="description"[^>]*>/, tags)
-        .replace('<div id="root"></div>', `<div id="root">${body}</div>`);
+        .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(title)}</title>`)
+        .replace(/<meta name="description"[^>]*>/, () => tags)
+        .replace('<div id="root"></div>', () => `<div id="root">${body}</div>`);
 }
 
 // Tests point FRONTEND_DIST at a separate build so they never overwrite what production serves.
@@ -1314,6 +1361,9 @@ if (fs.existsSync(dist)) {
     app.get(/^\/(?!api\/).*/, (req, res) => {
         const found = pageExists(req);
         res.set('Cache-Control', 'no-cache');
+        if (isNoindexPath(req, found)) {
+            res.set('X-Robots-Tag', 'noindex');
+        }
         // An unknown URL still gets the app (which shows the default market), but as a 404.
         res.status(found ? 200 : 404).type('html').send(renderIndex(indexHtml(), req, { found }));
     });
