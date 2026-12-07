@@ -2,34 +2,26 @@ import { useEffect } from 'react';
 import { useWallet } from '@solana/wallet-adapter-react';
 import { BRAND } from './brand';
 
-// Backpack names the site in its connect and signing prompts after document.title, read once
-// when its script starts in the page, which can be a second or more after load. A tab title
-// that leads with the price ("100.957 SOL/USDC · …") then becomes the site's name in the wallet.
-// So the tab shows just the brand (index.html sets it before any script) until Backpack is in
-// the page, or until it plainly isn't installed, and only then gets the page's own title.
-const HOLD_AFTER_LOAD_MS = 4000;
+// Preserve the server-rendered per-page <title> immediately on load (never wipe it to the
+// bare brand name for crawlers or visitors). Only temporarily show the brand while a wallet
+// connection prompt is actively in progress.
+const initialTitle = typeof document !== 'undefined' ? document.title : BRAND;
 
 let wanted = null;
-let held = true;
 let connecting = false;
 
-const apply = () => { document.title = held || connecting || !wanted ? BRAND : wanted; };
+const apply = () => {
+  if (typeof document === 'undefined') return;
+  if (connecting) {
+    document.title = BRAND;
+  } else if (wanted) {
+    document.title = wanted;
+  } else if (initialTitle) {
+    document.title = initialTitle;
+  }
+};
 
-function release() {
-  if (!held) return;
-  held = false;
-  apply();
-}
-
-if (window.backpack) release();
-else {
-  const poll = setInterval(() => { if (window.backpack) { clearInterval(poll); release(); } }, 100);
-  const giveUp = () => setTimeout(() => { clearInterval(poll); release(); }, HOLD_AFTER_LOAD_MS);
-  if (document.readyState === 'complete') giveUp();
-  else window.addEventListener('load', giveUp, { once: true });
-}
-
-/** Sets the tab title (shown once wallets have read the site name). */
+/** Sets the tab title for the active route/market. */
 export function setPageTitle(title) {
   wanted = title;
   apply();
@@ -40,6 +32,6 @@ export function useBrandTitleWhileConnecting() {
   const { connecting: now } = useWallet();
   useEffect(() => {
     connecting = now;
-    apply();
+    if (now || wanted) apply();
   }, [now]);
 }

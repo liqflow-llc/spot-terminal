@@ -1,4 +1,5 @@
-.app { display: flex; flex-direction: column; height: 100%; }
+.app { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+.trade-workspace { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 600px; flex-shrink: 0; }
 .boot { display: flex; align-items: center; justify-content: center; gap: 10px; flex: 1; color: var(--text-2); min-height: 200px; }
 
 .trade-grid {
@@ -20,7 +21,80 @@
 .area-account { grid-area: account; }
 .mobile-tabs { display: none; }
 
+.market-about, .ssr-article {
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+}
+.market-about-inner, .ssr-article {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 20px 36px;
+}
+.market-about h1, .ssr-article h1 {
+  margin: 0 0 10px;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text);
+}
+.market-about h2, .ssr-article h2 {
+  margin: 20px 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.market-about p, .ssr-article p {
+  margin: 0 0 10px;
+  line-height: 1.6;
+}
+.market-about-summary { color: var(--text); font-weight: 500; }
+.market-about-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px 20px;
+  margin: 16px 0 0;
+  padding: 14px 16px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.market-about-facts dt {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.market-about-facts dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-all;
+}
+.market-about-nav ul, .ssr-article ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.market-about-nav li a, .ssr-article li a {
+  color: var(--text-2);
+  font-size: 12px;
+}
+.market-about-nav li a:hover, .ssr-article li a:hover { color: var(--accent); }
+.market-about-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.market-about-footer a { color: var(--muted); }
+.market-about-footer a:hover { color: var(--text); }
+
 @media (max-width: 1100px) {
+  .trade-workspace { height: auto; min-height: 0; }
   .trade-grid {
     grid-template-columns: 280px minmax(0, 1fr);
     grid-template-rows: minmax(420px, 1fr) auto 300px;

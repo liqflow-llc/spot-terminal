@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getJSON } from '../services/api';
+import { getInitialMarket } from '../initialData';
 
 /** "<baseMint>-<quoteMint>": a pair with no Manifest market, traded through Jupiter only. */
 export const isPairAddress = (address) => /^[1-9A-HJ-NP-Za-km-z]{32,44}-[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address || '');
@@ -7,7 +8,7 @@ export const pairAddress = (baseMint, quoteMint) => `${baseMint}-${quoteMint}`;
 
 /** Live data for one market: ticker, aggregated book and recent trades, over one EventSource. */
 export function useMarketStream(address) {
-  const [market, setMarket] = useState(null);
+  const [market, setMarket] = useState(() => getInitialMarket(address));
   const [book, setBook] = useState(null);
   const [trades, setTrades] = useState([]);
   const [error, setError] = useState(null);
@@ -16,7 +17,7 @@ export function useMarketStream(address) {
   useEffect(() => {
     if (!address) return undefined;
     let closed = false;
-    setMarket(null);
+    setMarket((prev) => (prev?.address === address ? prev : getInitialMarket(address)));
     setBook(null);
     setTrades([]);
     setError(null);

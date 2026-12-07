@@ -1228,46 +1228,68 @@ function formatNumber(n) {
     return n >= 1 ? n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 2 : 4 }) : n.toPrecision(4);
 }
 
-// Crawlable content for #root. Without it every page reached Google as the same empty shell
-// (the SPA draws everything client-side), so Search Console sat on 1,000 market pages as
-// "Discovered - currently not indexed": identical bodies, and no HTML links pointing at
-// them -- they were reachable only from the sitemap. React's createRoot replaces this
-// on mount, so people never see it; it states the same figures the page then shows.
-const SEO_HIDDEN = 'position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap';
+// Visible server-rendered content for #root. On /trade/:address, React hydrates from the
+// embedded __SPOT_INITIAL__ payload and renders the same visible MarketAbout article below
+// the trading workspace so Googlebot sees distinct, non-hidden per-token content before and
+// after JavaScript execution.
 const usdCompact = (n) => n == null ? null
     : n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(2)}M`
     : n >= 1e3 ? `$${(n / 1e3).toFixed(1)}K` : `$${n.toFixed(0)}`;
-const marketLinks = (list, heading) => list.length ? `<nav aria-label="${escapeHtml(heading)}"><h2>${escapeHtml(heading)}</h2><ul>${
+const marketLinks = (list, heading) => list.length ? `<nav class="market-about-nav" aria-label="${escapeHtml(heading)}"><h2>${escapeHtml(heading)}</h2><ul>${
     list.map(v => `<li><a href="/trade/${escapeHtml(v.address)}">${escapeHtml(v.symbol)}${v.base.name ? ` (${escapeHtml(v.base.name)})` : ''}</a></li>`).join('')
 }</ul></nav>` : '';
 
-function seoBody(req) {
+function seoPayload(req) {
     const m = req.path.match(/^\/trade\/([1-9A-HJ-NP-Za-km-z]{32,44})$/);
     const s = m && markets.summary(m[1]);
     if (s) {
-        const v = marketView(s);
+        const v = marketView(s, { withHiLo: true });
         const name = v.base.name || v.base.symbol;
+        const quoteName = v.quote.name || v.quote.symbol;
         const facts = [
             v.last != null && `Last price ${formatNumber(v.last)} ${v.quote.symbol}`,
             v.change24h != null && `${v.change24h >= 0 ? '+' : ''}${(v.change24h * 100).toFixed(2)}% over 24 hours`,
             v.volume24hUsd != null && `${usdCompact(v.volume24hUsd)} traded in the last 24 hours`,
             v.bestBid != null && v.bestAsk != null && `best bid ${formatNumber(v.bestBid)}, best ask ${formatNumber(v.bestAsk)}`,
+            v.orders != null && `${v.orders} open limit ${v.orders === 1 ? 'order' : 'orders'} on book`,
         ].filter(Boolean);
         const related = findableMarkets(30).filter(o => o.address !== v.address).slice(0, 24);
-        return `<article style="${SEO_HIDDEN}"><h1>${escapeHtml(name)} (${escapeHtml(v.symbol)}) order book on Solana</h1>`
-            + (facts.length ? `<p>${escapeHtml(facts.join('; '))}.</p>` : '')
-            + `<p>Trade ${escapeHtml(name)} against ${escapeHtml(v.quote.symbol)} on a Solana on-chain order book with zero trading fees. Limit orders settle straight to your wallet when they fill.</p>`
-            + `<p><a href="/">All Solana order books</a></p>`
-            + marketLinks(related, 'Other active markets') + '</article>';
+        const body = `<article class="market-about" aria-label="About ${escapeHtml(v.symbol)}"><div class="market-about-inner">`
+            + `<div class="market-about-main">`
+            + `<h1>${escapeHtml(name)} (${escapeHtml(v.symbol)}) order book on Solana</h1>`
+            + (facts.length ? `<p class="market-about-summary">${escapeHtml(facts.join('; '))}.</p>` : '')
+            + `<p class="market-about-desc">Trade ${escapeHtml(name)} (${escapeHtml(v.base.symbol)}) against ${escapeHtml(quoteName)} (${escapeHtml(v.quote.symbol)}) on a Solana on-chain order book with zero trading fees. Limit orders on ${escapeHtml(config.brand)} run on Manifest and settle directly to your wallet when they fill.</p>`
+            + `<dl class="market-about-facts">`
+            + `<div><dt>Base token</dt><dd>${escapeHtml(name)} (${escapeHtml(v.base.symbol)})</dd></div>`
+            + `<div><dt>Token mint</dt><dd class="mono"><a href="https://solscan.io/token/${escapeHtml(v.base.mint)}" target="_blank" rel="noreferrer">${escapeHtml(v.base.mint)}</a></dd></div>`
+            + `<div><dt>Quote token</dt><dd>${escapeHtml(quoteName)} (${escapeHtml(v.quote.symbol)})</dd></div>`
+            + `<div><dt>Market account</dt><dd class="mono">${escapeHtml(v.address)}</dd></div>`
+            + `<div><dt>Venue</dt><dd>Manifest on-chain order book</dd></div>`
+            + `<div><dt>Trading fee</dt><dd>0% (Solana network fees only)</dd></div>`
+            + `</dl></div>`
+            + marketLinks(related, 'Other active markets')
+            + `<footer class="market-about-footer"><a href="/">All Solana order books</a><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a></footer>`
+            + `</div></article>`;
+        const initial = {
+            market: v,
+            related: related.map(r => ({
+                address: r.address,
+                symbol: r.symbol,
+                baseName: r.base.name || r.base.symbol,
+            })),
+        };
+        return { body, initial };
     }
     if (req.path === '/') {
-        return `<article style="${SEO_HIDDEN}"><h1>${escapeHtml(config.brand)}: Solana order books</h1>`
+        const body = `<article class="ssr-article"><h1>${escapeHtml(config.brand)}: Solana order books</h1>`
             + `<p>${escapeHtml(DEFAULT_DESCRIPTION)}</p>`
-            + marketLinks(findableMarkets(60), 'Most active markets') + '</article>';
+            + marketLinks(findableMarkets(60), 'Most active markets')
+            + `<footer class="market-about-footer"><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a></footer></article>`;
+        return { body, initial: null };
     }
     if (req.path === '/terms') {
         const brand = escapeHtml(config.brand);
-        return `<article style="${SEO_HIDDEN}">`
+        const body = `<article class="ssr-article">`
             + `<h1>Terms of Service</h1>`
             + `<p>${brand} is operated by LiqFlow LLC, a Florida limited liability company. These Terms govern your use of ${brand} and its API.</p>`
             + `<h2>Non-custodial order book interface</h2>`
@@ -1279,10 +1301,11 @@ function seoBody(req) {
             + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
             + `<p><a href="/privacy">Privacy Policy</a> · <a href="/">All Solana order books</a></p>`
             + `</article>`;
+        return { body, initial: null };
     }
     if (req.path === '/privacy') {
         const brand = escapeHtml(config.brand);
-        return `<article style="${SEO_HIDDEN}">`
+        const body = `<article class="ssr-article">`
             + `<h1>Privacy Policy</h1>`
             + `<p>${brand} is operated by LiqFlow LLC, a Florida limited liability company. There are no accounts, no email addresses, and no cookies. Nothing is sold or shared for advertising.</p>`
             + `<h2>What is collected</h2>`
@@ -1291,8 +1314,9 @@ function seoBody(req) {
             + `<p>Private keys and seed phrases never reach ${brand}. Browser localStorage is used only for wallet reconnection, starred markets, theme, quote filter, and TradingView chart preferences. For privacy requests or deletion of off-chain wallet records once open orders are closed, email <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
             + `<p><a href="/terms">Terms of Service</a> · <a href="/">All Solana order books</a></p>`
             + `</article>`;
+        return { body, initial: null };
     }
-    return '';
+    return { body: '', initial: null };
 }
 
 function isNoindexPath(req, found) {
@@ -1334,13 +1358,19 @@ function renderIndex(html, req, { found = true } = {}) {
             publisher: { '@type': 'Organization', name: 'LiqFlow LLC', email: 'support@liqflow.app' },
         }).replace(/</g, '\\u003c')}</script>`] : []),
     ].join('\n    ');
-    const body = found
-        ? seoBody(req)
-        : `<article style="${SEO_HIDDEN}"><h1>Page not found</h1><p>This page does not exist on ${escapeHtml(config.brand)}.</p><p><a href="/">All Solana order books</a></p></article>`;
+    const seo = found
+        ? seoPayload(req)
+        : {
+            body: `<article class="ssr-article"><h1>Page not found</h1><p>This page does not exist on ${escapeHtml(config.brand)}.</p><p><a href="/">All Solana order books</a></p></article>`,
+            initial: null,
+        };
+    const initialScript = seo.initial
+        ? `\n    <script id="__SPOT_INITIAL__" type="application/json">${JSON.stringify(seo.initial).replace(/</g, '\\u003c')}</script>`
+        : '';
     return html
         .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(title)}</title>`)
         .replace(/<meta name="description"[^>]*>/, () => tags)
-        .replace('<div id="root"></div>', () => `<div id="root">${body}</div>`);
+        .replace('<div id="root"></div>', () => `<div id="root">${seo.body}</div>${initialScript}`);
 }
 
 // Tests point FRONTEND_DIST at a separate build so they never overwrite what production serves.

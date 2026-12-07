@@ -10,9 +10,11 @@ import ErrorBoundary from './ErrorBoundary.jsx';
 import OrderForm from './OrderForm.jsx';
 import AccountPanel from './AccountPanel.jsx';
 import NoMarketPanel from './NoMarketPanel.jsx';
+import MarketAbout from './MarketAbout.jsx';
 import { isPairAddress, useMarketStream } from '../hooks/useMarketStream';
 import { useAccount } from '../hooks/useAccount';
 import { setPageTitle } from '../pageTitle';
+import { formatPrice } from '../utils/format';
 import { BRAND } from '../brand';
 import './TradePage.css';
 
@@ -40,7 +42,10 @@ export default function TradePage() {
   }, [noMarket, market, address, navigate]);
 
   useEffect(() => {
-    if (market) setPageTitle(`${market.last ? market.last.toPrecision(6) : ''} ${market.symbol} · ${BRAND}`);
+    if (market) {
+      const price = market.last ? ` ${formatPrice(market.last)} ${market.quote.symbol}` : '';
+      setPageTitle(`${market.symbol}${price} · ${BRAND}`);
+    }
   }, [market]);
 
   // Clicking a book level fills the order form's price.
@@ -56,41 +61,44 @@ export default function TradePage() {
   }
 
   return (
-    <div className="app">
-      <TopBar />
-      <MarketHeader market={market} />
-      <div className="mobile-tabs">
-        {MOBILE_TABS.map(t => (
-          <button key={t} type="button" className={`tab ${mobileTab === t ? 'active' : ''}`} onClick={() => setMobileTab(t)}>{t}</button>
-        ))}
+    <div className="app trade-page">
+      <div className="trade-workspace">
+        <TopBar />
+        <MarketHeader market={market} />
+        <div className="mobile-tabs">
+          {MOBILE_TABS.map(t => (
+            <button key={t} type="button" className={`tab ${mobileTab === t ? 'active' : ''}`} onClick={() => setMobileTab(t)}>{t}</button>
+          ))}
+        </div>
+        <main className={`trade-grid show-${mobileTab.toLowerCase()}`}>
+          <section className="panel area-book">
+            {noMarket ? <NoMarketPanel market={market} /> : <OrderBook book={book} market={market} onPick={pickPrice} />}
+          </section>
+          <section className="panel area-chart">
+            <ErrorBoundary name="chart">
+            <TradingViewChart
+              address={address}
+              market={market}
+              ammOnly={noMarket}
+              onTrade={onTrade}
+              orders={account?.orders}
+              onCancelOrder={(order) => setOrderAction({ type: 'cancel', order, at: Date.now() })}
+              onMoveOrder={(order, price) => setOrderAction({ type: 'edit', order, price, at: Date.now() })}
+            />
+            </ErrorBoundary>
+          </section>
+          <section className="panel area-form">
+            <OrderForm market={market} book={book} account={account} pickedPrice={pickedPrice} onPlaced={refresh} />
+          </section>
+          <section className="panel area-trades">
+            <Trades trades={trades} market={market} empty={noMarket ? `No ${market?.symbol || ''} order book yet, so no trades to show here. The chart shows where it trades on other Solana DEXs.` : undefined} />
+          </section>
+          <section className="panel area-account">
+            <AccountPanel account={account} market={market} wallet={wallet} onChange={refresh} action={orderAction} />
+          </section>
+        </main>
       </div>
-      <main className={`trade-grid show-${mobileTab.toLowerCase()}`}>
-        <section className="panel area-book">
-          {noMarket ? <NoMarketPanel market={market} /> : <OrderBook book={book} market={market} onPick={pickPrice} />}
-        </section>
-        <section className="panel area-chart">
-          <ErrorBoundary name="chart">
-          <TradingViewChart
-            address={address}
-            market={market}
-            ammOnly={noMarket}
-            onTrade={onTrade}
-            orders={account?.orders}
-            onCancelOrder={(order) => setOrderAction({ type: 'cancel', order, at: Date.now() })}
-            onMoveOrder={(order, price) => setOrderAction({ type: 'edit', order, price, at: Date.now() })}
-          />
-          </ErrorBoundary>
-        </section>
-        <section className="panel area-form">
-          <OrderForm market={market} book={book} account={account} pickedPrice={pickedPrice} onPlaced={refresh} />
-        </section>
-        <section className="panel area-trades">
-          <Trades trades={trades} market={market} empty={noMarket ? `No ${market?.symbol || ''} order book yet, so no trades to show here. The chart shows where it trades on other Solana DEXs.` : undefined} />
-        </section>
-        <section className="panel area-account">
-          <AccountPanel account={account} market={market} wallet={wallet} onChange={refresh} action={orderAction} />
-        </section>
-      </main>
+      <MarketAbout market={market} address={address} />
     </div>
   );
 }
