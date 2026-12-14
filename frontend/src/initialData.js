@@ -26,3 +26,8 @@ export function getInitialRelatedMarkets() {
   const data = readInitialPayload();
   return Array.isArray(data?.related) ? data.related : null;
 }
+
+export function getInitialHomeMarkets() {
+  const data = readInitialPayload();
+  return Array.isArray(data?.home?.markets) ? data.home.markets : null;
+}

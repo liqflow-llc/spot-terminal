@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Navigate, Route, Routes, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useSearchParams } from 'react-router-dom';
 import TradePage from './components/TradePage.jsx';
 import { lazy, Suspense } from 'react';
 // Pages most visits never open load on demand.
@@ -8,7 +8,38 @@ const Terms = lazy(() => import('./legal/Terms.jsx'));
 const Privacy = lazy(() => import('./legal/Privacy.jsx'));
 const pageFallback = <div className="boot"><span className="spinner" /></div>;
 import { getJSON } from './services/api';
+import { getInitialHomeMarkets } from './initialData';
+import { BRAND } from './brand';
 import { useBrandTitleWhileConnecting } from './pageTitle';
+
+/** Fallback directory view when /api/ is blocked (e.g. crawlers obeying robots.txt) or unreachable. */
+function HomeFallback() {
+  const markets = getInitialHomeMarkets() || [];
+  return (
+    <article className="ssr-article">
+      <h1>{BRAND}: Solana order books</h1>
+      <p>Trade Solana tokens on on-chain order books with zero trading fees. Limit orders pay out to your wallet automatically; market orders get the best price across Solana.</p>
+      {markets.length > 0 && (
+        <nav className="market-about-nav" aria-label="Most active markets">
+          <h2>Most active markets</h2>
+          <ul>
+            {markets.map((m) => (
+              <li key={m.address}>
+                <Link to={`/trade/${m.address}`}>
+                  {m.symbol}{m.baseName ? ` (${m.baseName})` : ''}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )}
+      <footer className="market-about-footer">
+        <Link to="/terms">Terms of Service</Link>
+        <Link to="/privacy">Privacy Policy</Link>
+      </footer>
+    </article>
+  );
+}
 
 /** Send "/" to the busiest verified market. */
 function DefaultMarket() {
@@ -19,7 +50,8 @@ function DefaultMarket() {
       .catch(() => setTarget(''));
   }, []);
   if (target === null) return <div className="boot"><span className="spinner" /> Loading markets…</div>;
-  return <Navigate to={target ? `/trade/${target}` : '/trade'} replace />;
+  if (!target) return <HomeFallback />;
+  return <Navigate to={`/trade/${target}`} replace />;
 }
 
 /** Old juporderbook.com links: /orderbook?token=<symbol or mint> -> that token's busiest market. */

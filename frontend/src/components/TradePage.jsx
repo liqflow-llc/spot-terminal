@@ -51,7 +51,7 @@ export default function TradePage() {
   // Clicking a book level fills the order form's price.
   const pickPrice = useCallback((price) => setPickedPrice({ price, at: Date.now() }), []);
 
-  if (error) {
+  if (error && !market) {
     return (
       <div className="app">
         <TopBar />

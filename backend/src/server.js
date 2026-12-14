@@ -357,6 +357,11 @@ setInterval(() => {
 const streamsPerIp = new Map();
 const MAX_STREAMS_PER_IP = 8;
 
+app.use('/api', (req, res, next) => {
+    res.set('X-Robots-Tag', 'noindex, nofollow');
+    next();
+});
+
 app.get('/api/config', (req, res) => {
     res.json({ keeper: keeperKeypair.publicKey.toBase58(), resolutions: SUPPORTED_RESOLUTIONS });
 });
@@ -1156,28 +1161,66 @@ app.get('/robots.txt', (req, res) => {
         'User-agent: *',
         'Allow: /',
         'Disallow: /api/',
+        'Disallow: /cdn-cgi/',
         '',
         `Sitemap: ${siteOrigin(req)}/sitemap.xml`,
         '',
     ].join('\n'));
 });
 
-// The markets worth finding: both tokens verified and trading, busiest first. Shared by the
-// sitemap and the crawlable links in each page's server-rendered body.
-function findableMarkets(limit) {
-    return markets.allSummaries()
-        .filter(s => s.bidCount + s.askCount > 0)
-        .map(marketView)
-        .filter(v => v.base.verified && v.quote.verified)
-        .sort((a, b) => (b.volume24hUsd ?? 0) - (a.volume24hUsd ?? 0))
-        .slice(0, limit);
+// Stable ranking for selecting the single canonical market of a (baseMint, quoteMint) pair:
+// active books ahead of empty ones, meaningful 24h USD volume (>= $1), lifetime on-chain
+// quote volume (monotonically non-decreasing), open order count, then deterministic address.
+function compareCanonicalEntries(a, b) {
+    const activeDiff = Number(b.v.orders > 0) - Number(a.v.orders > 0);
+    if (activeDiff) return activeDiff;
+    const aVol = (a.v.volume24hUsd ?? 0) >= 1 ? a.v.volume24hUsd : 0;
+    const bVol = (b.v.volume24hUsd ?? 0) >= 1 ? b.v.volume24hUsd : 0;
+    if (bVol !== aVol) return bVol - aVol;
+    const lifeDiff = (b.s.quoteVolumeAtoms ?? 0) - (a.s.quoteVolumeAtoms ?? 0);
+    if (lifeDiff) return lifeDiff;
+    if (b.v.orders !== a.v.orders) return b.v.orders - a.v.orders;
+    return a.s.address.localeCompare(b.s.address);
 }
 
-// The home page, the legal pages, and the markets worth finding.
+// Single canonical Manifest market address for a (baseMint, quoteMint) pair. Secondary
+// permissionless markets for the same token pair canonicalize here instead of competing.
+function canonicalMarketAddress(summary) {
+    const siblings = markets.allSummaries()
+        .filter(o => o.baseMint === summary.baseMint && o.quoteMint === summary.quoteMint);
+    if (siblings.length <= 1) return summary.address;
+    const best = siblings
+        .map(s => ({ s, v: marketView(s) }))
+        .sort(compareCanonicalEntries)[0];
+    return best ? best.s.address : summary.address;
+}
+
+// The markets worth finding: both tokens verified, deduplicated to one canonical market per
+// (baseMint, quoteMint) pair, with real trading activity or a two-sided order book. Shared by
+// the sitemap and the crawlable links in each page's server-rendered body.
+function findableMarkets(limit) {
+    const byPair = new Map();
+    for (const s of markets.allSummaries()) {
+        if (s.bidCount + s.askCount <= 0) continue;
+        const v = marketView(s);
+        if (!v.base.verified || !v.quote.verified) continue;
+        const key = `${s.baseMint}|${s.quoteMint}`;
+        const entry = { s, v };
+        const prev = byPair.get(key);
+        if (!prev || compareCanonicalEntries(entry, prev) < 0) byPair.set(key, entry);
+    }
+    return [...byPair.values()]
+        .filter(({ v }) => (v.volume24hUsd ?? 0) > 0 || (v.bestBid != null && v.bestAsk != null))
+        .sort(compareCanonicalEntries)
+        .slice(0, limit)
+        .map(({ v }) => v);
+}
+
+// The home page, the legal pages, and the canonical markets worth finding.
 app.get('/sitemap.xml', (req, res) => {
     const origin = siteOrigin(req);
     const today = new Date().toISOString().slice(0, 10);
-    const tradable = findableMarkets(1000);
+    const tradable = findableMarkets(500);
     const url = (loc, priority, freq) => `  <url><loc>${escapeHtml(origin + loc)}</loc><lastmod>${today}</lastmod><changefreq>${freq}</changefreq><priority>${priority}</priority></url>`;
     const body = [
         url('/', '1.0', 'daily'),
@@ -1281,11 +1324,21 @@ function seoPayload(req) {
         return { body, initial };
     }
     if (req.path === '/') {
+        const top = findableMarkets(60);
         const body = `<article class="ssr-article"><h1>${escapeHtml(config.brand)}: Solana order books</h1>`
             + `<p>${escapeHtml(DEFAULT_DESCRIPTION)}</p>`
-            + marketLinks(findableMarkets(60), 'Most active markets')
+            + marketLinks(top, 'Most active markets')
             + `<footer class="market-about-footer"><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a></footer></article>`;
-        return { body, initial: null };
+        const initial = {
+            home: {
+                markets: top.map(r => ({
+                    address: r.address,
+                    symbol: r.symbol,
+                    baseName: r.base.name || r.base.symbol,
+                })),
+            },
+        };
+        return { body, initial };
     }
     if (req.path === '/terms') {
         const brand = escapeHtml(config.brand);
@@ -1326,7 +1379,10 @@ function isNoindexPath(req, found) {
 function renderIndex(html, req, { found = true } = {}) {
     const { title, description } = pageMeta(req, { found });
     const origin = siteOrigin(req);
-    const url = `${origin}${req.path === '/' ? '' : req.path}`;
+    const m = found ? req.path.match(/^\/trade\/([1-9A-HJ-NP-Za-km-z]{32,44})$/) : null;
+    const s = m && markets.summary(m[1]);
+    const canonicalPath = s ? `/trade/${canonicalMarketAddress(s)}` : req.path;
+    const url = `${origin}${canonicalPath}`;
     const image = `${origin}/og.png`;
     const noindex = isNoindexPath(req, found);
     const tags = [

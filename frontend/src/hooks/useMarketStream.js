@@ -17,12 +17,20 @@ export function useMarketStream(address) {
   useEffect(() => {
     if (!address) return undefined;
     let closed = false;
-    setMarket((prev) => (prev?.address === address ? prev : getInitialMarket(address)));
+    const initial = getInitialMarket(address);
+    setMarket((prev) => (prev?.address === address ? prev : initial));
     setBook(null);
     setTrades([]);
     setError(null);
 
-    getJSON(`/api/markets/${address}`).then(m => !closed && setMarket(m)).catch(err => !closed && setError(err.message));
+    getJSON(`/api/markets/${address}`)
+      .then(m => !closed && setMarket(m))
+      .catch(err => {
+        if (closed) return;
+        // Keep rendering server-hydrated market data when live refresh is blocked (e.g. crawlers
+        // obeying robots.txt Disallow: /api/) or transiently unavailable; only fail on 404 or missing data.
+        if (!initial || err?.status === 404) setError(err.message);
+      });
     // A pair with no Manifest market ("<base>-<quote>") has no book or trades to stream.
     if (isPairAddress(address)) return () => { closed = true; };
     getJSON(`/api/markets/${address}/trades?limit=80`).then(r => !closed && setTrades(r.trades)).catch(() => {});
