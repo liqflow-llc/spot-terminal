@@ -62,6 +62,9 @@ const DISABLED_FEATURES = [
 ];
 
 const BID = '#2ebd85', ASK = '#f6465d', MUTED = '#6f7a89';
+const isFilled = (o) => o.status === 'claimed' || isWaiting(o) || isFilledCancel(o);
+const SHOW_TRADES_KEY = 'spot.chartTrades'; // 'off': no arrows for the wallet's past trades
+const savedShowTrades = () => { try { return localStorage.getItem(SHOW_TRADES_KEY) !== 'off'; } catch { return true; } };
 const LINE_STATUSES = new Set(['open', 'expired', 'placing', 'replacing']);
 
 export default function TradingViewChart({ address, market, ammOnly = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
@@ -85,6 +88,8 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   const ammOnlyRef = useRef(ammOnly);
   ammOnlyRef.current = ammOnly;
   const toggleRef = useRef(null);
+  const tradesBtnRef = useRef(null);
+  const [showTrades, setShowTrades] = useState(savedShowTrades);
   const { theme } = useTheme();
   const themeRef = useRef(theme);    // the theme the chart is showing
   const [ready, setReady] = useState(0); // bumps when the chart is ready or shows a new market
@@ -134,6 +139,10 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
         btn.style.cursor = 'pointer';
         btn.addEventListener('click', () => { if (!ammOnlyRef.current) setSource(sourceRef.current === 'amm' ? 'manifest' : 'amm'); });
         toggleRef.current = btn;
+        const trades = widget.createButton({ align: 'left' });
+        trades.style.cursor = 'pointer';
+        trades.addEventListener('click', () => setShowTrades(on => !on));
+        tradesBtnRef.current = trades;
         setReady(r => r + 1);
       }).catch(err => reportError('chart_toggle_failed', err));
       widget.onChartReady(() => {
@@ -192,6 +201,24 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       + `<span style="${source === 'amm' ? on : off}">All DEXs</span>`;
   }, [source, ammOnly, ready]);
 
+  // The switch for the arrows that mark the wallet's past trades; there once it has any here.
+  const hasTrades = (orders || []).some(o => o.market === address && isFilled(o));
+  useEffect(() => {
+    const btn = tradesBtnRef.current;
+    if (!btn) return;
+    // TradingView wraps the button (and its divider): hide all of it.
+    const slot = btn.closest('[class*="group-"]') || btn;
+    slot.style.display = hasTrades ? '' : 'none';
+    btn.setAttribute('aria-pressed', String(showTrades));
+    btn.setAttribute('title', `${showTrades ? 'Hide' : 'Show'} the arrows marking your past trades`);
+    btn.innerHTML = `<span style="${showTrades ? 'font-weight:600;color:#4c8dff' : 'opacity:.7'}">My trades: ${showTrades ? 'on' : 'off'}</span>`;
+  }, [showTrades, hasTrades, ready]);
+  useEffect(() => {
+    try {
+      if (showTrades) localStorage.removeItem(SHOW_TRADES_KEY); else localStorage.setItem(SHOW_TRADES_KEY, 'off');
+    } catch { /* storage unavailable: lasts until the page closes */ }
+  }, [showTrades]);
+
   // The wallet's open orders as price lines (drag to change the price, ✕ to cancel), filled ones
   // as "Sold" / "Bought" lines until they're collected (✕ collects), and its
   // filled orders as buy/sell markers.
@@ -203,7 +230,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     } catch (err) {
       reportError('chart_orders_failed', err); // drawing orders is a nicety; never break the chart
     }
-  }, [orders, address, ready, theme]);
+  }, [orders, address, ready, theme, showTrades]);
 
   // Our licence is Advanced Charts: the Trading Platform's order lines aren't available, so open
   // orders are plain horizontal-line drawings with a box of ours on each (chartOrderBoxes.js; drag
@@ -211,7 +238,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   function drawOrders(chart) {
     const here = (orders || []).filter(o => o.market === address);
     const open = new Map(here.filter(o => LINE_STATUSES.has(o.status) || isWaiting(o)).map(o => [o.id, o]));
-    const filled = new Map(here.filter(o => o.status === 'claimed' || isWaiting(o) || isFilledCancel(o)).map(o => [o.id, o]));
+    const filled = new Map(here.filter(o => showTrades && isFilled(o)).map(o => [o.id, o]));
     const removeEntity = (id) => { try { chart.removeEntity(id); } catch { /* already gone */ } };
 
     for (const [id, entry] of linesRef.current) {
