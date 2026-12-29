@@ -234,7 +234,7 @@ function parseMint(mint) {
 }
 
 export class OrderService {
-    constructor({ markets, store, keeperPubkey, referencePrice = null, jupiter = null, usdPrices = null, ledger = null, resolveMarket = null, chainAccount = null }) {
+    constructor({ markets, store, keeperPubkey, referencePrice = null, jupiter = null, usdPrices = null, ledger = null, resolveMarket = null, chainAccount = null, onBooks = null }) {
         // async (walletPk) => { nonces: [address], orders: [open order this server has no record
         // of], scan }: what the wallet's own transactions show (server.js, history/chainHistory.js).
         this.chainAccount = async (walletPk) => {
@@ -245,6 +245,9 @@ export class OrderService {
                 return { nonces: [], orders: [], scan: null };
             }
         };
+        // (walletPk) => { orders, seats }: those same open orders and the markets the wallet has a seat
+        // in, from the books in memory. chainAccount reads the wallet's whole history: hundreds of calls.
+        this.onBooks = onBooks || (() => ({ orders: [], seats: [] }));
         this.ledger = ledger; // what moved into / out of SpotTerminal, for tax exports (orders/ledger.js)
         this.markets = markets;
         // Swaps also work on a pair with no Manifest market ("<baseMint>-<quoteMint>").
@@ -1503,7 +1506,7 @@ export class OrderService {
      * Every market where the wallet has something to collect: fill proceeds and leftovers it can
      * withdraw now, and orders that are over but still hold funds (expired, or filled all but a
      * sliver). Orders still trading are never touched. `seats` / `orders`: the markets the wallet
-     * has a seat in and its orders this server has no record of (see chainAccount in server.js).
+     * has a seat in and its orders this server has no record of (see onBooks in server.js).
      */
     collectTargets(walletPk, { seats = [], orders: chainOrders = [] } = {}) {
         const wallet = walletPk.toBase58();
@@ -1534,7 +1537,7 @@ export class OrderService {
     /** Collect everything collectTargets() finds, in one approval. */
     async prepareCollectAll({ wallet }) {
         const walletPk = parseWallet(wallet);
-        const targets = this.collectTargets(walletPk, await this.chainAccount(walletPk));
+        const targets = this.collectTargets(walletPk, this.onBooks(walletPk));
         return this.prepareMarkets(walletPk, targets, { kind: 'collectAll', title: 'Collect all', nothing: 'There is nothing to collect right now.' });
     }
 
@@ -1549,7 +1552,7 @@ export class OrderService {
         for (const o of this.store.forWallet(walletPk.toBase58())) {
             if ((o.status === 'open' || o.status === 'expired') && (!market || o.market === market)) target(o.market).batch.push(o);
         }
-        for (const o of (await this.chainAccount(walletPk)).orders) if (!market || o.market === market) target(o.market).chain.push(o);
+        for (const o of this.onBooks(walletPk).orders) if (!market || o.market === market) target(o.market).chain.push(o);
         return this.prepareMarkets(walletPk, [...byMarket.values()], { kind: 'cancelAll', title: 'Cancel all', nothing: market ? 'No open orders on this market' : 'No open orders' });
     }
 

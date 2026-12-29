@@ -125,6 +125,7 @@ const orders = new OrderService({
     jupiter: (path, init) => registry.jupFetch(path, init),
     usdPrices: (mints) => registry.getPrices(mints),
     chainAccount: (walletPk) => chainAccount(walletPk),
+    onBooks: (walletPk) => onBooks(walletPk),
 });
 const keeper = new Keeper({ markets, store: orderStore, keypair: keeperKeypair, ledger });
 orders.onPlaced = (id) => keeper.track(id);
@@ -790,6 +791,11 @@ async function livePayoutAccounts(walletPk, addresses) {
     return accounts;
 }
 
+// What the books in memory say about a wallet: no RPC calls.
+function onBooks(walletPk) {
+    return { orders: chainOnlyOrders(walletPk, orderStore.forWallet(walletPk.toBase58())), seats: seatMarkets(walletPk) };
+}
+
 // Payout accounts and open orders of a wallet that only the chain knows about, for the Account
 // page's close button (orders/orderService.js). The payout accounts come from the history scan,
 // so they can show up a little after the first visit (`scan.done`).
@@ -800,7 +806,6 @@ async function chainAccount(walletPk) {
     return {
         nonces: d.payoutAccounts,
         orders: chainOnlyOrders(walletPk, orderStore.forWallet(wallet)),
-        seats: seatMarkets(walletPk),
         scan: { scanning: h.scanning, done: h.done },
     };
 }
@@ -1130,7 +1135,7 @@ app.get('/api/account/funds', rateLimit('account', 40, 60_000), (req, res) => {
         });
     }
     res.set('Cache-Control', 'no-cache');
-    const collectable = orders.collectTargets(walletPk, { seats: seatMarkets(walletPk), orders: chainOnlyOrders(walletPk, mine) }).length;
+    const collectable = orders.collectTargets(walletPk, onBooks(walletPk)).length;
     res.json({ markets: out, collectable });
 });
 
