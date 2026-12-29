@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { ammTicker, createDatafeed } from '../services/datafeed';
 import { formatAmount, priceDecimals } from '../utils/format';
+import { isFilledCancel, isWaiting } from '../utils/orders';
 import { createOrderBoxes } from './chartOrderBoxes';
 import { reportError } from '../services/report';
 import { useTheme } from '../theme';
@@ -191,7 +192,8 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       + `<span style="${source === 'amm' ? on : off}">All DEXs</span>`;
   }, [source, ammOnly, ready]);
 
-  // The wallet's open orders as price lines (drag to change the price, ✕ to cancel) and its
+  // The wallet's open orders as price lines (drag to change the price, ✕ to cancel), filled ones
+  // as "Sold" / "Bought" lines until they're collected (✕ collects), and its
   // filled orders as buy/sell markers.
   useEffect(() => {
     const widget = widgetRef.current;
@@ -208,8 +210,8 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   // either to change the price), and fills are arrows.
   function drawOrders(chart) {
     const here = (orders || []).filter(o => o.market === address);
-    const open = new Map(here.filter(o => LINE_STATUSES.has(o.status)).map(o => [o.id, o]));
-    const filled = new Map(here.filter(o => o.status === 'claimed' || o.status === 'unclaimed').map(o => [o.id, o]));
+    const open = new Map(here.filter(o => LINE_STATUSES.has(o.status) || isWaiting(o)).map(o => [o.id, o]));
+    const filled = new Map(here.filter(o => o.status === 'claimed' || isWaiting(o) || isFilledCancel(o)).map(o => [o.id, o]));
     const removeEntity = (id) => { try { chart.removeEntity(id); } catch { /* already gone */ } };
 
     for (const [id, entry] of linesRef.current) {
@@ -228,7 +230,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       chart.createShape({ price: o.price }, {
         shape: 'horizontal_line',
         // Orders found only on-chain can't be edited here (no payout of ours to replace).
-        lock: o.status !== 'open' || o.source === 'chain',
+        lock: o.status !== 'open' || o.source === 'chain' || isWaiting(o),
         disableSave: true,
         disableUndo: true,
         overrides: { linecolor: color, linestyle: 2, linewidth: 1 },
@@ -251,7 +253,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       const holder = { address, entityId: null };
       fillsRef.current.set(o.id, holder);
       const buy = o.side === 'buy';
-      chart.createShape({ time: Math.floor((o.filledAt || o.claimedAt || o.updatedAt || o.createdAt) / 1000), price: o.price }, {
+      chart.createShape({ time: Math.floor((o.filledAt || o.almostFilledAt || o.claimedAt || o.updatedAt || o.createdAt) / 1000), price: o.price }, {
         shape: buy ? 'arrow_up' : 'arrow_down',
         text: `${buy ? 'Bought' : 'Sold'} ${formatQty(o.size)}`,
         lock: true,
@@ -274,16 +276,17 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       onCancel: (id) => { const o = linesRef.current.get(id)?.order; if (o) handlersRef.current.onCancelOrder?.(o); },
     });
     boxesRef.current.set(open.map((o) => {
-      const expired = o.status === 'expired', resting = o.status === 'open';
+      const expired = o.status === 'expired', waiting = isWaiting(o), resting = o.status === 'open' && !waiting;
+      const side = o.side === 'buy' ? (waiting ? 'Bought' : 'Buy') : (waiting ? 'Sold' : 'Sell');
       return {
         id: o.id,
         key: `${lineKey(o, address)}|${theme}`,
-        label: `${o.side === 'buy' ? 'Buy' : 'Sell'}${expired ? ' · expired' : resting ? '' : '…'}`,
-        quantity: formatQty(o.remaining ?? o.size),
+        label: `${side}${expired ? ' · expired' : resting || waiting ? '' : '…'}`,
+        quantity: formatQty(waiting ? o.size : o.remaining ?? o.size),
         color: expired ? MUTED : o.side === 'buy' ? BID : ASK,
         background: CHART_THEME[theme].bg,
         movable: resting && o.source !== 'chain',
-        cancelTitle: expired ? 'Withdraw to your wallet' : resting ? 'Cancel order' : null,
+        cancelTitle: expired || waiting ? 'Collect to your wallet' : resting ? 'Cancel order' : null,
         // Follows the line while that is being dragged.
         getPrice: () => {
           const entityId = linesRef.current.get(o.id)?.entityId;

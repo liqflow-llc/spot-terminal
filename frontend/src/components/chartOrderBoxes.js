@@ -1,5 +1,5 @@
 // Boxes on the chart for the wallet's open orders: [ Sell | 14.60K | ✕ ] on the order's line. Drag
-// one to change the price, ✕ to cancel. TradingView's own order lines need its Trading Platform
+// one to change the price, ✕ to cancel. A filled one says Sold / Bought, and ✕ collects it. TradingView's own order lines need its Trading Platform
 // licence (ours is Advanced Charts), so these are our elements, placed inside the chart's pane
 // (under its menus and dialogs) and kept at the order's price as the chart scrolls and zooms.
 import { formatPrice, priceDecimals } from '../utils/format';

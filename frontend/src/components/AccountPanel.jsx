@@ -6,6 +6,7 @@ import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
 import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
+import { isDustLeft, isFilledCancel } from '../utils/orders';
 import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
@@ -39,12 +40,6 @@ const tradeLabel = (t) => {
 };
 const placedThrough = (o) => (o.app ? `Placed through ${o.app}.` : '');
 const HISTORY_POLL_MS = 5000;
-
-// An open order filled all but a sliver nobody will take. Cancelling collects everything.
-const DUST_LEFT = 0.001;
-const isDustLeft = (o) => o.status === 'open' && o.remaining > 0 && o.remaining / o.size <= DUST_LEFT;
-// ...and once collected that way it's recorded as cancelled, but the trade happened: show it as filled.
-const isFilledCancel = (o) => o.status === 'cancelled' && o.filled != null && o.size > 0 && 1 - o.filled / o.size <= DUST_LEFT;
 
 export default function AccountPanel({ account, market, wallet, onChange, action }) {
   const { signAllTransactions } = useWallet();
@@ -109,7 +104,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   // Actions started from the chart's order lines.
   useEffect(() => {
     if (!action) return;
-    if (action.type === 'cancel') cancel(action.order);
+    if (action.type === 'cancel') (action.order.status === 'unclaimed' ? collect : cancel)(action.order);
     else if (action.type === 'edit' && action.order.status === 'open') setEditing({ ...action.order, initialPrice: action.price });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [action]);
