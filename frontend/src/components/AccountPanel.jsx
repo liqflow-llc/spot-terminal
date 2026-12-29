@@ -40,6 +40,8 @@ const HISTORY_POLL_MS = 5000;
 // on a remainder nobody will take. Cancelling collects everything (one approval).
 const DUST_LEFT = 0.001;
 const isDustLeft = (o) => o.status === 'open' && o.remaining > 0 && o.remaining / o.size <= DUST_LEFT;
+// ...and once collected that way it's recorded as cancelled, but the trade happened: show it as filled.
+const isFilledCancel = (o) => o.status === 'cancelled' && o.filled != null && o.size > 0 && 1 - o.filled / o.size <= DUST_LEFT;
 
 export default function AccountPanel({ account, market, wallet, onChange, action }) {
   const { signAllTransactions } = useWallet();
@@ -77,7 +79,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
     ...orders.filter(o => !OPEN.has(o.status)),
     ...(chain?.orders || []).filter(o => !OPEN.has(o.status) && !recorded.has(`${o.market}:${o.sequenceNumber}`)),
     ...(chain?.trades || []).map(t => ({ ...t, status: 'trade', filled: t.size })),
-  ].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  ].map(o => (isFilledCancel(o) ? { ...o, status: 'filled' } : o))
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
 
   async function run(key, request, successTitle) {
     setBusy(key);

@@ -768,7 +768,10 @@ app.get('/api/history', rateLimit('account', 40, 60_000), async (req, res) => {
 function publicOrder(o) {
     const { claimTx, nearClaimTx, ...rest } = o;
     const symbol = `${registry.display(o.baseMint).symbol}/${registry.display(o.quoteMint).symbol}`;
-    return { ...rest, symbol, size: Number(o.baseAtoms) / 10 ** o.baseDecimals };
+    const out = { ...rest, symbol, size: Number(o.baseAtoms) / 10 ** o.baseDecimals };
+    // How much a finished order filled. While it rests, `remaining` (read from the live book) says so.
+    if (o.filledAtoms && o.status !== 'open' && o.status !== 'expired') out.filled = Number(o.filledAtoms) / 10 ** o.baseDecimals;
+    return out;
 }
 
 const NATIVE = 'So11111111111111111111111111111111111111112';
