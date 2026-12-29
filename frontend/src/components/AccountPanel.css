@@ -5,6 +5,8 @@
 .ap-table td { padding: 6px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ap-table .r { text-align: right; }
 .ap-table tr.other-market td { opacity: .7; }
+.ap-pair { color: inherit; }
+.ap-pair:hover { color: var(--accent); text-decoration: underline; }
 .status { font-weight: 500; }
 .status.claimed { color: var(--bid); }
 .status.claiming, .status.placing { color: var(--accent); }
@@ -19,5 +21,12 @@
 .ap-actions .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .edit-order { display: flex; flex-direction: column; gap: 10px; min-width: min(360px, 80vw); }
 .edit-order .small { font-size: 12px; margin: 0; }
-.ap-title-actions { display: flex; gap: 6px; align-items: center; }
+.ap-title-actions { display: flex; gap: 10px; align-items: center; }
+.ap-check { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; white-space: nowrap; cursor: pointer; }
+.ap-check input { accent-color: var(--accent); }
 .ap-note { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12px; }
+@media (max-width: 600px) {
+  .area-account .panel-title { flex-wrap: wrap; height: auto; min-height: 38px; row-gap: 0; }
+  .area-account .panel-title .tab { white-space: nowrap; }
+  .ap-title-actions { margin-left: auto; padding: 6px 0; }
+}

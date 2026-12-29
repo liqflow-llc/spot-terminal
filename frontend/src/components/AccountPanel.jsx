@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useWallet } from '@solana/wallet-adapter-react';
 import { useWalletModal } from '@solana/wallet-adapter-react-ui';
 import { useToast } from './Toasts.jsx';
@@ -47,9 +48,12 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   const [tab, setTab] = useState(TABS[0]);
   const [busy, setBusy] = useState(null);
   const [editing, setEditing] = useState(null);
+  const [allMarkets, setAllMarkets] = useState(true); // open orders: every market, or only this one
 
   const orders = account?.orders || [];
   const open = orders.filter(o => OPEN.has(o.status));
+  const shownOpen = allMarkets ? open : open.filter(o => o.market === market?.address);
+  const elsewhere = open.length - shownOpen.length;
 
   // History: this server's records, plus what the chain shows (orders placed anywhere, and Jupiter
   // and Manifest market trades), read in the background the first time (see /api/history).
@@ -113,11 +117,16 @@ export default function AccountPanel({ account, market, wallet, onChange, action
         <div className="tabs">
           {TABS.map(t => (
             <button key={t} type="button" className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
-              {t}{t === 'Open orders' && open.length ? ` (${open.length})` : ''}
+              {t}{t === 'Open orders' && shownOpen.length ? ` (${shownOpen.length})` : ''}
             </button>
           ))}
         </div>
         <div className="ap-title-actions">
+        {tab === 'Open orders' && wallet && (
+          <label className="ap-check" title="Show your open orders on every market, not only this one">
+            <input type="checkbox" checked={allMarkets} onChange={e => setAllMarkets(e.target.checked)} /> All Markets
+          </label>
+        )}
         {tab === 'Open orders' && cancellable.length > 1 && (
           <button type="button" className="btn small" disabled={busy === 'cancel-all'} onClick={cancelAll} title="Cancel every open order on this market and return the funds">
             {busy === 'cancel-all' ? '…' : `Cancel all (${cancellable.length})`}
@@ -137,12 +146,12 @@ export default function AccountPanel({ account, market, wallet, onChange, action
           <Balances account={account} market={market} onWithdraw={withdraw} busy={busy === 'withdraw'} />
         ) : (
           <OrdersTable
-            orders={tab === 'Open orders' ? open : history}
+            orders={tab === 'Open orders' ? shownOpen : history}
             market={market}
             onCancel={tab === 'Open orders' ? cancel : null}
             onEdit={tab === 'Open orders' ? setEditing : null}
             busy={busy}
-            empty={tab === 'Open orders' ? 'No open orders' : chain && !chain.scan?.done ? 'Reading your history from the blockchain…' : 'No past orders yet'}
+            empty={tab === 'Open orders' ? (elsewhere ? `No open orders on this market (${elsewhere} on other markets)` : 'No open orders') : chain && !chain.scan?.done ? 'Reading your history from the blockchain…' : 'No past orders yet'}
           />
         )}
         {wallet && account && tab === 'Order history' && chain?.scan && (
@@ -184,7 +193,7 @@ function OrdersTable({ orders, market, onCancel, onEdit, busy, empty }) {
           return (
             <tr key={o.id} className={o.market === market?.address ? '' : 'other-market'}>
               <td className="num muted">{formatDateTime(o.createdAt)}</td>
-              <td>{o.symbol || '—'}</td>
+              <td>{o.market && o.symbol ? <Link className="ap-pair" to={`/trade/${o.market}`} title={`Go to ${o.symbol}`}>{o.symbol}</Link> : o.symbol || '—'}</td>
               <td className={o.side === 'buy' ? 'bid' : 'ask'}>{o.side === 'buy' ? 'Buy' : 'Sell'}</td>
               <td className="r num">{formatPrice(o.price)}</td>
               <td className="r num">{formatAmount(o.size)}</td>
