@@ -46,6 +46,9 @@ half a minute; nothing is signed in advance or kept for later.
   placing any order on that market.
 - **Partial fills** can be withdrawn while the order keeps resting. An order filled all but a sliver
   nobody will take offers Collect, which cancels the rest and moves everything to the wallet.
+- **Collect all** (Open orders) does that for every market at once: it lists what will arrive, then sends
+  one transaction per market under a single approval. Expired orders and slivers are closed; orders still
+  trading are left alone.
 - **Cancelling or editing** also collects what's waiting in that market.
 
 Until December 29, 2026 each order also signed a durable-nonce *claim* that the keeper submitted

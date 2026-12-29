@@ -107,6 +107,7 @@ const createMarket = async (base, quote) => {
     return signers[0].publicKey.toBase58();
 };
 const mBQ = await createMarket(BASE, QUOTE);
+const mBQ2 = await createMarket(BASE, QUOTE); // a second market, for Collect all
 
 const markets = new ManifestMarkets();
 await markets.scan();
@@ -379,6 +380,70 @@ await test('Landed, but reported as expired: treated as done, not as "nothing ha
     await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
 });
 
+const quoteBalance = async () => BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(QUOTE, maker.publicKey))).value.amount);
+await test('Collect all: a full fill, a partial fill and an expired order in two markets, one approval; amounts exactly as shown; a trading order stays', async () => {
+    assert.equal(service.collectTargets(maker.publicKey).length, 0, 'nothing to collect yet');
+    await expectUserError(service.prepareCollectAll({ wallet }), /nothing to collect/);
+    const full = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '3' });
+    const partial = await placeOrder({ market: mBQ2, side: 'sell', price: '2', size: '10' });
+    const expiring = await placeOrder({ market: mBQ2, side: 'sell', price: '50', size: '7', expiresInSeconds: 60 });
+    await takerBuys(mBQ, 6_000_000n);
+    await takerBuys(mBQ2, 8_000_000n);
+    await waitFor(() => store.get(full.id).status === 'unclaimed', 'the full fill is noticed');
+    await waitFor(() => store.get(expiring.id).status === 'expired', 'the order expires', 150_000);
+    await markets.refresh(mBQ2);
+    assert.equal(service.collectTargets(maker.publicKey).length, 2);
+    await expectExpired(await service.prepareCollectAll({ wallet }), walletState);
+    const [b0, q0] = [await baseBalance(), await quoteBalance()];
+    const prepared = await service.prepareCollectAll({ wallet });
+    assert.equal(prepared.transactions.length, 2);
+    const shown = Object.fromEntries(prepared.summary.markets.map(m => [m.market, [m.base.amount, m.quote.amount, m.expired]]));
+    assert.deepEqual(shown, { [mBQ]: [0, 6, 0], [mBQ2]: [7, 8, 1] });
+    const res = await submit(prepared);
+    assert.equal(res.collected.length, 2);
+    assert.equal(res.failed.length, 0);
+    assert.equal(await baseBalance() - b0, 7_000_000n);
+    assert.equal(await quoteBalance() - q0, 14_000_000n);
+    assert.equal(store.get(full.id).status, 'claimed');
+    assert.equal(store.get(expiring.id).status, 'cancelled');
+    assert.equal(store.get(partial.id).status, 'open');
+    assert.equal(service.collectTargets(maker.publicKey).length, 0);
+});
+
+await test('Collect all: one market fails, the other is still collected, and the failed one can be collected again', async () => {
+    const a = await placeOrder({ market: mBQ, side: 'sell', price: '1.9', size: '1' });
+    await takerBuys(mBQ, 1_900_000n);
+    await takerBuys(mBQ2, 2_000_000n); // the partial order above
+    await waitFor(() => store.get(a.id).status === 'unclaimed', 'fill noticed');
+    await markets.refresh(mBQ2);
+    const prepared = await service.prepareCollectAll({ wallet });
+    assert.equal(prepared.transactions.length, 2);
+    await withdraw(); // mBQ is collected some other way first: its transaction can't work any more
+    const res = await submit(prepared);
+    assert.deepEqual(res.collected.map(c => c.market), [mBQ2]);
+    assert.deepEqual(res.failed.map(f => f.market), [mBQ]);
+    log('user sees:', JSON.stringify(res.failed[0].error));
+    assert.equal(service.collectTargets(maker.publicKey).length, 0);
+    const [left] = store.forWallet(wallet).filter(o => o.market === mBQ2 && o.status === 'open');
+    await submit(await service.prepareCancel({ wallet, orderId: left.id }));
+});
+
+await test('Collect all: an order filled all but a sliver is closed and all of it arrives', async () => {
+    const order = await placeOrder({ market: mBQ, side: 'sell', price: '1.8', size: '1000' });
+    await takerBuys(mBQ, 1_799_100_000n); // 999.5 of 1000
+    await markets.refresh(mBQ);
+    assert.equal(store.get(order.id).status, 'open');
+    const [b0, q0] = [await baseBalance(), await quoteBalance()];
+    const prepared = await service.prepareCollectAll({ wallet });
+    const [m] = prepared.summary.markets;
+    assert.deepEqual([m.base.amount, m.quote.amount, m.leftovers, m.expired], [0.5, 1799.1, 1, 0]);
+    await submit(prepared);
+    assert.equal(await baseBalance() - b0, 500_000n);
+    assert.equal(await quoteBalance() - q0, 1_799_100_000n);
+    assert.equal(store.get(order.id).status, 'cancelled');
+    assert.equal(service.collectTargets(maker.publicKey).length, 0);
+});
+
 let lastOrder;
 await test('Close account approved too slowly: clear message, the order stays open, accounts kept', async () => {
     lastOrder = await legacy(await placeOrder({ market: mBQ, side: 'sell', price: '1.5', size: '1' }));
@@ -487,6 +552,22 @@ await test('UI: first order is one approval; too slow in the wallet → clear me
         await clickText('.of-submit', 'Sell');
         await toastSays('order placed', 60_000);
         assert.equal(await page.evaluate(() => window.__signCount), approvals + 1, 'one approval');
+
+        log('UI: Collect all is greyed out until an order fills, then lists what it collects');
+        const collectBtn = () => page.evaluate(() => { const b = document.querySelector('.ap-collect-all'); return [b.disabled, b.parentElement.title]; });
+        assert.deepEqual(await collectBtn(), [true, "There's nothing to collect"]);
+        await takerBuys(mBQ, 90_000_000n);
+        await page.waitForFunction(() => !document.querySelector('.ap-collect-all').disabled, { timeout: 60_000 });
+        await clearToasts();
+        const before = await page.evaluate(() => window.__signCount);
+        await clickText('.ap-collect-all', 'Collect all');
+        await page.waitForFunction(() => document.querySelector('.collect-table')?.textContent.includes('90'), { timeout: 30_000 });
+        assert.equal(await page.evaluate(() => window.__signCount), before, 'nothing signed before the list is shown and confirmed');
+        await sleep(10_000); // reading it costs nothing
+        await clickText('.modal button', 'Collect to wallet');
+        await toastSays('Collected to wallet', 60_000);
+        assert.equal(await page.evaluate(() => window.__signCount), before + 1, 'one approval');
+        await page.waitForFunction(() => !document.querySelector('.modal') && document.querySelector('.ap-collect-all').disabled, { timeout: 30_000 });
 
         log('UI: creating a market, approved too slowly: the dialog says so, and Try again opens the market');
         const FRESH = await spl.createMint(connection, taker, taker.publicKey, null, 6);

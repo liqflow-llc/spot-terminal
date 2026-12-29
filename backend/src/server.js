@@ -11,7 +11,7 @@ import { ManifestMarkets } from './venues/manifest/markets.js';
 import { ArcherVenue } from './venues/archer/archer.js';
 import { TradeStore, SUPPORTED_RESOLUTIONS } from './marketdata/tradeStore.js';
 import { OrderStore, claimReservations } from './orders/orderStore.js';
-import { OrderService, UserError } from './orders/orderService.js';
+import { OrderService, UserError, DUST_LEFT } from './orders/orderService.js';
 import { Keeper, loadKeeperKeypair } from './orders/keeper.js';
 import { Ledger } from './orders/ledger.js';
 import { TAX_APPS, buildRows, exportCsv } from './tax/exports.js';
@@ -659,7 +659,10 @@ app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
         if (resting.has(o.sequenceNumber)) o.remaining = resting.get(o.sequenceNumber);
         else if (!(o.placeSlot && o.placeSlot > dataSlot)) o.remaining = 0;
     }
-    out.orders.push(...chainOnlyOrders(walletPk, out.orders));
+    const chainOrders = chainOnlyOrders(walletPk, out.orders);
+    out.orders.push(...chainOrders);
+    // In how many markets Collect all would find something (0: nothing to collect).
+    out.collectable = orders.collectTargets(walletPk, { seats: seatMarkets(walletPk), orders: chainOrders }).length;
     res.set('Cache-Control', 'no-cache');
     res.json(out);
 });
@@ -753,6 +756,7 @@ async function chainAccount(walletPk) {
     return {
         nonces: d.payoutAccounts,
         orders: chainOnlyOrders(walletPk, orderStore.forWallet(wallet)),
+        seats: seatMarkets(walletPk),
         scan: { scanning: h.scanning, done: h.done },
     };
 }
@@ -888,6 +892,14 @@ app.post('/api/orders/cancel', writeLimit, handle(body => orders.prepareCancel(b
 app.post('/api/orders/edit', writeLimit, handle(body => orders.prepareEdit(body)));
 app.post('/api/orders/cancel-all', writeLimit, handle(body => orders.prepareCancelAll(body)));
 app.post('/api/orders/withdraw', writeLimit, handle(body => orders.prepareWithdraw(body)));
+app.post('/api/orders/collect-all', writeLimit, handle(async (body) => {
+    const prepared = await orders.prepareCollectAll(body);
+    for (const m of prepared.summary.markets) {
+        for (const side of [m.base, m.quote]) side.symbol = registry.display(side.mint).symbol;
+        m.symbol = `${m.base.symbol}/${m.quote.symbol}`;
+    }
+    return prepared;
+}));
 app.post('/api/markets/create', writeLimit, handle(body => orders.prepareCreateMarket(body)));
 app.get('/api/push/key', (req, res) => res.json({ publicKey: notifier.publicKey }));
 app.post('/api/push/subscribe', writeLimit, handle(async ({ wallet, subscription }) => {
@@ -1031,7 +1043,6 @@ app.get('/api/tax/export', rateLimit('tax', 30, 60_000), (req, res) => {
 // the rest is held for older orders' pre-signed payouts. `collectOrderId`: an order to cancel to
 // collect everything: an open one filled all but a sliver, or the remainder an older order left
 // resting after its near-full payout.
-const DUST_LEFT = 0.001;
 app.get('/api/account/funds', rateLimit('account', 40, 60_000), (req, res) => {
     let walletPk;
     try {

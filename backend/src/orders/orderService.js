@@ -38,6 +38,9 @@ const PREPARE_TTL_MS = 3 * 60 * 1000;
 const CREATE_MARKET_CU = 100_000;
 const MAX_SLIPPAGE_BPS = 1000;
 const CANCEL_ALL_MAX = 6;
+const COLLECT_ALL_MAX = 10; // markets (one transaction each) per Collect all; the rest on another go
+// An open order filled all but this share is "collected": what's left is too little for anyone to take.
+export const DUST_LEFT = 0.001;
 const SLOT_SECONDS_FALLBACK = 0.22; // if the RPC can't say (it was 0.4 until Solana sped up in 2026)
 const SLOT_TIME_CACHE_MS = 10 * 60 * 1000;
 const RESEND_MS = 2000;
@@ -126,6 +129,7 @@ function describePending(p) {
     if (p.kind === 'swap') return { in: p.result?.inAmount, out: p.result?.outAmount, price: p.result?.price };
     if (p.kind === 'smart') return { now_in: p.swap?.result?.inAmount, now_out: p.swap?.result?.outAmount, now_price: p.swap?.result?.price, rest: p.order?.baseAtoms, limit: p.order?.price, market: short(p.market) };
     if (p.kind === 'cancel') return { order: p.orderId };
+    if (p.kind === 'collectAll') return { markets: p.parts?.map(x => short(x.market)).join(',') };
     if (p.kind === 'cancelAll') return { orders: p.orderIds?.length };
     if (p.kind === 'createMarket') return { market: short(p.market) };
     if (p.kind === 'closePayout') return { accounts: p.nonceAddresses?.length, sol: p.refundLamports / 1e9 };
@@ -685,6 +689,35 @@ export class OrderService {
             for (const orderId of pending.orderIds) this.markCancelled(orderId, { cancelSignature: signature });
             this.markCollected(pending.collects, signature);
             return { ok: true, signature, cancelled: pending.orderIds.length };
+        }
+
+        if (pending.kind === 'collectAll') {
+            // Independent transactions, one per market: send them together, and one that fails
+            // doesn't stop the others.
+            const results = await Promise.all(pending.parts.map(async (part, i) => {
+                const { market, batch } = part;
+                try {
+                    this.refuseIfPayingOut(batch.map(o => o.id));
+                    const signature = await this.send(txs[i], pending);
+                    this.recordLanded({ kind: batch.length ? 'cancelAll' : 'withdraw', wallet: pending.wallet, sig: signature, moves: part.moves, fills: part.fills, market });
+                    for (const o of batch) {
+                        if (o.remainder) this.store.update(o.id, { remainderOnBook: false, remainderCancelSignature: signature });
+                        else this.markCancelled(o.id, { cancelSignature: signature });
+                    }
+                    this.markCollected(part.collects, signature);
+                    await this.markets.refresh(market).catch(() => {});
+                    return { market, signature };
+                } catch (err) {
+                    log.warn('orders', 'collect_market_failed', { wallet: short(pending.wallet), market: short(market), msg: errorDetail(err) });
+                    return { market, err };
+                }
+            }));
+            const landed = results.filter(r => r.signature);
+            if (!landed.length) throw results[0].err;
+            return {
+                ok: true, signature: landed[0].signature, collected: landed,
+                failed: results.filter(r => r.err).map(({ market, err }) => ({ market, error: err instanceof UserError ? err.message : 'Something went wrong, please try again.' })),
+            };
         }
 
         if (pending.kind === 'cancel' || pending.kind === 'withdraw') {
@@ -1395,8 +1428,8 @@ export class OrderService {
         const withdrawn = await this.appendWithdrawAll(tx, walletPk, ctx, { excludeOrderId: ids });
         // A market only holding orders this server never recorded: their deposits aren't in its
         // ledger, so neither is the withdrawal (the tax export takes it from the chain).
-        const moves = batch.length ? withdrawMoves(ctx, withdrawn) : [];
-        return { tx, moves, collects, fills: batch.map(o => ({ orderId: o.id, filledAtoms: this.filledSoFar(o) })) };
+        const moves = batch.length || !chainSeqs.length ? withdrawMoves(ctx, withdrawn) : [];
+        return { tx, ctx, withdrawn, moves, collects, fills: batch.map(o => ({ orderId: o.id, filledAtoms: this.filledSoFar(o) })) };
     }
 
     /**
@@ -1465,6 +1498,92 @@ export class OrderService {
                 title: 'Close account',
                 detail: `${total ? `Cancels ${total} open order${total === 1 ? '' : 's'} and returns their funds. ` : ''}Refunds ${(refundLamports / 1e9).toFixed(5)} SOL rent.`,
                 cancelled: total, refundSol: refundLamports / 1e9,
+            },
+        };
+    }
+
+    /**
+     * Every market where the wallet has something to collect: fill proceeds and leftovers it can
+     * withdraw now, and orders that are over but still hold funds (expired, or filled all but a
+     * sliver). Orders still trading are never touched. `seats` / `orders`: the markets the wallet
+     * has a seat in and its orders this server has no record of (see chainAccount in server.js).
+     */
+    collectTargets(walletPk, { seats = [], orders: chainOrders = [] } = {}) {
+        const wallet = walletPk.toBase58();
+        const mine = this.store.forWallet(wallet)
+            .filter(o => ['open', 'expired', 'unclaimed'].includes(o.status) || (o.status === 'claimed' && o.remainderOnBook));
+        const expiredElsewhere = chainOrders.filter(o => o.status === 'expired');
+        const targets = [];
+        for (const address of new Set([...seats, ...mine.map(o => o.market), ...expiredElsewhere.map(o => o.market)])) {
+            const market = this.markets.get(address);
+            if (!market?.hasSeat(walletPk)) continue;
+            const left = new Map(this.markets.allOrders(address).map(o => [o.sequenceNumber.toString(), BigInt(o.numBaseAtoms.toString())]));
+            const batch = [];
+            for (const o of mine) {
+                if (o.market !== address || o.status === 'unclaimed') continue;
+                const resting = left.get(o.sequenceNumber);
+                const dust = o.status === 'open' && !o.nearClaimTx && resting > 0n && Number(resting) / Number(o.baseAtoms) <= DUST_LEFT;
+                if (o.status === 'expired' || dust || (o.status === 'claimed' && resting > 0n)) batch.push(o);
+            }
+            const chainSeqs = expiredElsewhere.filter(o => o.market === address && left.has(o.sequenceNumber)).map(o => o.sequenceNumber);
+            const reserved = claimReservations(this.store, wallet, address, market, new Set(batch.map(o => o.id)));
+            const free = BigInt(market.getWithdrawableBalanceAtoms(walletPk, true).toString()) > reserved.base
+                || BigInt(market.getWithdrawableBalanceAtoms(walletPk, false).toString()) > reserved.quote;
+            if (free || chainSeqs.length || batch.some(o => left.has(o.sequenceNumber))) targets.push({ market: address, batch, chainSeqs });
+        }
+        return targets;
+    }
+
+    /**
+     * Collect everything collectTargets() finds, in one approval: one transaction per market. The
+     * summary lists exactly what the transactions move, for the user to check before signing.
+     */
+    async prepareCollectAll({ wallet }) {
+        const walletPk = parseWallet(wallet);
+        const targets = this.collectTargets(walletPk, await this.chainAccount(walletPk));
+        const blockhash = targets.length ? await connection.getLatestBlockhash('confirmed') : null;
+        let firstError = null, later = Math.max(0, targets.length - COLLECT_ALL_MAX);
+        const built = await Promise.all(targets.slice(0, COLLECT_ALL_MAX).map(async (t) => {
+            const batch = t.batch.slice(0, CANCEL_ALL_MAX);
+            const chainSeqs = t.chainSeqs.slice(0, CANCEL_ALL_MAX - batch.length);
+            const cut = batch.length + chainSeqs.length < t.batch.length + t.chainSeqs.length;
+            try {
+                const part = await this.buildCancelTx(walletPk, t.market, batch, blockhash, chainSeqs);
+                if (!part.withdrawn) return null; // collected in the meantime
+                if (cut) later += 1;
+                return { ...part, market: t.market, batch, chainSeqs };
+            } catch (err) {
+                log.warn('orders', 'collect_market_skipped', { wallet: short(walletPk.toBase58()), market: short(t.market), msg: errorDetail(err) });
+                firstError ??= err;
+                later += 1;
+                return null;
+            }
+        }));
+        const parts = built.filter(Boolean);
+        if (!parts.length) throw firstError || new UserError('There is nothing to collect right now.');
+        const id = crypto.randomUUID();
+        this.pending.set(id, {
+            kind: 'collectAll', wallet: walletPk.toBase58(), createdAt: Date.now(), ...blockhash,
+            messages: parts.map(p => p.tx.serializeMessage()),
+            parts: parts.map(p => ({
+                market: p.market, moves: p.moves, fills: p.fills, collects: p.collects,
+                batch: p.batch.map(o => ({ id: o.id, remainder: o.status === 'claimed' })),
+            })),
+        });
+        return {
+            step: 'sign', id,
+            transactions: parts.map(p => p.tx.serialize({ requireAllSignatures: false }).toString('base64')),
+            summary: {
+                title: 'Collect all',
+                markets: parts.map(({ market, ctx, withdrawn, batch, chainSeqs }) => ({
+                    market,
+                    base: { mint: ctx.baseMint, amount: Number(withdrawn.base) / 10 ** ctx.baseDecimals },
+                    quote: { mint: ctx.quoteMint, amount: Number(withdrawn.quote) / 10 ** ctx.quoteDecimals },
+                    // Orders this takes off the book: they no longer trade, but still hold funds.
+                    expired: batch.filter(o => o.status === 'expired').length + chainSeqs.length,
+                    leftovers: batch.filter(o => o.status !== 'expired').length,
+                })),
+                later, // markets not (fully) covered this time
             },
         };
     }

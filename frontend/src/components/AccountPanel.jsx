@@ -9,6 +9,7 @@ import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
 import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
+import CollectAllModal from './CollectAllModal.jsx';
 
 // Orders that still hold something: resting, or filled and waiting for a withdraw ('unclaimed').
 const OPEN = new Set(['placing', 'open', 'unclaimed', 'claiming', 'expired', 'replacing']);
@@ -51,6 +52,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   const [tab, setTab] = useState(TABS[0]);
   const [busy, setBusy] = useState(null);
   const [editing, setEditing] = useState(null);
+  const [collecting, setCollecting] = useState(false);
   const [allMarkets, setAllMarkets] = useState(true); // open orders: every market, or only this one
 
   const orders = account?.orders || [];
@@ -133,6 +135,12 @@ export default function AccountPanel({ account, market, wallet, onChange, action
             <input type="checkbox" checked={allMarkets} onChange={e => setAllMarkets(e.target.checked)} /> All Markets
           </label>
         )}
+        {tab === 'Open orders' && wallet && (
+          // The hover text is on a wrapper: not every browser shows a disabled button's own.
+          <span className="ap-collect" title={!account ? undefined : account.collectable ? 'Move everything your orders have bought or sold, on every market, to your wallet' : "There's nothing to collect"}>
+            <button type="button" className="btn small primary ap-collect-all" disabled={!account?.collectable || !!busy} onClick={() => setCollecting(true)}>Collect all</button>
+          </span>
+        )}
         {tab === 'Open orders' && cancellable.length > 1 && (
           <button type="button" className="btn small" disabled={busy === 'cancel-all'} onClick={cancelAll} title="Cancel every open order on this market and return the funds">
             {busy === 'cancel-all' ? '…' : `Cancel all (${cancellable.length})`}
@@ -169,6 +177,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
           </div>
         )}
       </div>
+      {collecting && wallet && <CollectAllModal key={wallet} wallet={wallet} onClose={() => setCollecting(false)} onDone={onChange} />}
       {editing && <EditOrderModal order={editing} onClose={() => setEditing(null)} onDone={onChange} />}
     </>
   );
