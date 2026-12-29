@@ -7,7 +7,7 @@ import { reportError } from '../services/report';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
 import { toInputString } from '../utils/format';
 
-/** Change an open order's price and amount: one approval replaces the order and its payout. */
+/** Change an open order's price and amount: one approval replaces the order. */
 export default function EditOrderModal({ order, onClose, onDone }) {
   const { publicKey, signAllTransactions } = useWallet();
   const toast = useToast();

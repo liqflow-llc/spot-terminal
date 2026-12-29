@@ -1,7 +1,7 @@
 // UI end-to-end test: drives the real built frontend in Chrome with a mock Wallet Standard
 // wallet (signing with a funded localnet keypair), against a backend pointed at a local
 // validator running the real Manifest program. Places a sell order through the UI, fills it
-// from a taker, and checks the UI reports it as paid out.
+// from a taker, and withdraws the proceeds.
 //
 // Prereqs: local validator as in localnet-e2e.mjs; a test build of the frontend:
 //   (cd frontend && npx vite build --outDir dist-test)   (never the production dist/)
@@ -125,14 +125,9 @@ try {
     await setField('Amount', '10');
     await sleep(300);
     await clickText('.of-submit', 'Sell');
-    // First order: the one-time setup dialog.
-    await page.waitForFunction(() => document.querySelector('.modal')?.textContent.includes('Account page'), { timeout: 20000 });
-    await shot('0-setup-dialog');
-    await clickText('.modal button', 'Continue');
     await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('order placed')), { timeout: 60000 });
     const approvals = await page.evaluate(() => window.__signCount);
-    console.log(`  wallet approvals so far: ${approvals} (setup + order)`);
-    if (approvals !== 2) throw new Error(`expected 2 approvals (setup, then order+claim together), got ${approvals}`);
+    if (approvals !== 1) throw new Error(`a first order is one approval, with no setup; got ${approvals}`);
     await page.waitForFunction(() => document.querySelector('.ap-table tbody tr')?.textContent.includes('Open'), { timeout: 20000 });
     step('The order appears in the live order book');
     await page.waitForFunction(() => [...document.querySelectorAll('.ob-row.ask')].some(r => r.textContent.includes('2.50')), { timeout: 15000 });
@@ -158,16 +153,19 @@ try {
     const quoteBefore = BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(QUOTE, user.publicKey))).value.amount);
     await sendAndConfirmTransaction(connection, new Transaction().add(swapIx), [taker]);
 
-    step('Waiting for the automatic payout to show in the UI');
-    await clickText('.tab', 'Order history');
-    await page.waitForFunction(() => document.querySelector('.ap-table')?.textContent.includes('paid to wallet'), { timeout: 60000 });
+    step('The filled order asks for a withdraw, which moves the proceeds to the wallet');
+    await page.waitForFunction(() => document.querySelector('.ap-table')?.textContent.includes('Filled · withdraw'), { timeout: 60000 });
+    await shot('2-filled');
+    await clickText('.ap-actions button', 'Withdraw');
+    await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('Withdrawn to wallet')), { timeout: 60000 });
     const quoteAfter = BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(QUOTE, user.publicKey))).value.amount);
-    console.log(`  wallet received ${(Number(quoteAfter - quoteBefore) / 1e6).toFixed(6)} QUOTE with no further approval`);
-    if (quoteAfter - quoteBefore < 24_999_000n) throw new Error('payout did not reach the wallet');
-    if (await page.evaluate(() => window.__signCount) !== 2) throw new Error('payout should not need another approval');
+    if (quoteAfter - quoteBefore !== 25_000_000n) throw new Error(`the wallet should have received 25 QUOTE (got ${quoteAfter - quoteBefore})`);
+    if (await page.evaluate(() => window.__signCount) !== 2) throw new Error('withdrawing should be one approval');
+    await clickText('.tab', 'Order history');
+    await page.waitForFunction(() => document.querySelector('.ap-table')?.textContent.includes('paid to wallet'), { timeout: 20000 });
     await shot('2-paid-out');
 
-    step('Closing the account with an order still open: confirm, one approval, order cancelled, rent refunded');
+    step('Closing the account with an order still open: confirm, one approval, order cancelled');
     await setField('Price', '9');
     await setField('Amount', '1');
     await clickText('.of-submit', 'Sell');
@@ -175,7 +173,7 @@ try {
     const baseBeforeClose = BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(BASE, user.publicKey))).value.amount);
     await clickText('.topnav-item', 'Account');
     await page.waitForFunction(() => document.querySelector('.account-warning')?.textContent.includes('cancels your 1 open order'), { timeout: 20000 });
-    await clickText('.account-card button', 'Close account and refund');
+    await clickText('.account-card button', 'Close account');
     await page.waitForFunction(() => document.querySelector('.modal.danger')?.textContent.includes('Close account?'), { timeout: 10000 });
     await clickText('.modal button', 'Cancel orders and close');
     await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('Account closed')), { timeout: 60000 });
@@ -191,11 +189,11 @@ try {
     const lines = koinly.trim().split('\r\n');
     console.log('  koinly csv:\n   ' + lines.join('\n   '));
     if (lines[0] !== 'Date,Sent Amount,Sent Currency,Received Amount,Received Currency,Fee Amount,Fee Currency,Net Worth Amount,Net Worth Currency,Tag,Description,TxHash') throw new Error('Koinly header');
-    for (const want of ['payout-account rent deposit', 'funds for a limit order', 'limit order sell 10', 'filled order paid out', 'cancelled orders, funds returned', 'account closed, rent refunded']) {
+    for (const want of ['funds for a limit order', 'limit order sell 10', 'order proceeds withdrawn', 'cancelled orders, funds returned']) {
         if (!koinly.includes(want)) throw new Error(`Koinly CSV is missing: ${want}`);
     }
     if (!lines.slice(1).filter(l => !l.includes('limit order sell')).every(l => /,[1-9A-HJ-NP-Za-km-z]{60,90}$/.test(l))) throw new Error('every deposit / withdrawal carries its transaction hash');
-    await shot('3-refunded');
+    await shot('3-closed');
 
     step('A buy priced far above the market gets a strong warning, and can be backed out of');
     const stub = await page.evaluateOnNewDocument(() => { window.__refStub = 1; });
@@ -248,7 +246,7 @@ try {
     await page.click('.selector-btn');
     await page.waitForSelector('.selector-search');
     await paste('.selector-search', NEW_TOKEN.toBase58());
-    await clickText('.selector-create button', '/SOL');
+    await clickText('.selector-create-actions button', 'Create ');
     await page.waitForFunction(() => document.querySelector('.modal')?.textContent.includes('SOL (network rent'), { timeout: 30000 });
     await shot('5-create-market');
     await clickText('.modal button', 'Create market');
@@ -259,16 +257,19 @@ try {
     if (info.base?.mint !== NEW_TOKEN.toBase58() || info.quote?.symbol !== 'SOL') throw new Error(`unexpected market ${JSON.stringify(info).slice(0, 200)}`);
     console.log(`  created ${info.symbol} market ${created}`);
     await page.waitForFunction(() => document.querySelector('.selector-btn .pair-name')?.textContent.endsWith('/SOL'), { timeout: 20000 });
-    // The chart switches to the new market (its legend shows the new symbol).
-    const chartFrame = () => page.frames().find(f => f.url().startsWith('blob:'));
-    const end = Date.now() + 30000;
-    let legend = '';
-    while (Date.now() < end) {
-        legend = await chartFrame()?.evaluate(() => document.body.innerText).catch(() => '') || '';
-        if (legend.includes('/ SOL')) break;
-        await sleep(500);
+    // TradingView's chart (its licensed bundle isn't in every checkout) switches to the new market:
+    // its legend shows the new symbol.
+    if (fs.existsSync(path.join(here, '../../frontend/dist-test/charting_library'))) {
+        const chartFrame = () => page.frames().find(f => f.url().startsWith('blob:'));
+        const end = Date.now() + 30000;
+        let legend = '';
+        while (Date.now() < end) {
+            legend = await chartFrame()?.evaluate(() => document.body.innerText).catch(() => '') || '';
+            if (legend.includes('/ SOL')) break;
+            await sleep(500);
+        }
+        if (!legend.includes('/ SOL')) throw new Error(`chart did not switch to the new market (chart shows: ${legend.split('\n').filter(l => /Manifest|\//.test(l)).slice(0, 6).join(' | ')}; frames: ${page.frames().map(f => f.url().slice(0, 30))})`);
     }
-    if (!legend.includes('/ SOL')) throw new Error(`chart did not switch to the new market (chart shows: ${legend.split('\n').filter(l => /Manifest|\//.test(l)).slice(0, 6).join(' | ')}; frames: ${page.frames().map(f => f.url().slice(0, 30))})`);
     const priceBox = await page.evaluate(() => [...document.querySelectorAll('.of-field')].find(f => f.textContent.includes('Price')).querySelector('input').value);
     if (priceBox !== '') throw new Error(`price box kept the previous market's price (${priceBox})`);
     await shot('6-new-market');
@@ -308,9 +309,6 @@ try {
         if (expiry) await page.select('.of-expiry select', expiry);
         await sleep(300);
         await clickText('.of-submit', 'Sell');
-        // After the refund earlier, the next order asks for the deposit again.
-        const setup = await page.waitForFunction(() => document.querySelector('.modal')?.textContent.includes('deposit') || [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('order placed')), { timeout: 60000 });
-        if (await page.evaluate(() => !!document.querySelector('.modal'))) await clickText('.modal button', 'Continue');
         await page.waitForFunction((p) => [...document.querySelectorAll('.ap-table tbody tr')].some(r => r.textContent.includes(p) && r.textContent.includes('Open')), { timeout: 60000 }, price);
     };
     await clickText('.tab', 'Open orders');

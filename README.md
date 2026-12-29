@@ -34,43 +34,36 @@ Activity and book quality, measured on-chain from mainnet on October 4, 2026:
 
 ## Wallet abstraction
 
-Users never deposit, withdraw or wrap SOL by hand. Manifest keeps fill proceeds in the trader's
-balance inside the market, and only the owner's signature can withdraw them; durable nonces let
-proceeds reach the wallet the moment an order fills, without a custom on-chain program.
+Users never wrap SOL or deposit by hand. Every approval is one ordinary transaction, valid for
+about a minute; nothing is signed in advance or kept for later.
 
-- **Placing an order** is one wallet approval that signs two transactions:
-  1. *place*: creates token accounts, wraps SOL if needed, claims a Manifest seat, deposits exactly
-     what the order locks, places it, and unwraps leftover SOL;
-  2. *claim*: a durable-nonce transaction that withdraws the order's full-fill proceeds to the
-     user's own wallet (unwrapping SOL). The backend keeps it, and the keeper adds its fee-payer
-     signature and submits it the moment the order has fully filled. The keeper can't change the
-     transaction or send funds anywhere else: a claim can only ever pay its own user.
-- **Cancelling** cancels, withdraws everything the wallet has in that market, and advances the
-  nonce so the unused claim becomes invalid and the nonce is free for the next order.
-- A wallet's **first order** needs a one-time setup approval that creates two nonce accounts
-  (refundable rent, ~0.0029 SOL), because a claim must reference a nonce that already exists.
-  Each order then reuses a free nonce, and a spare is topped up automatically.
-  The **Account** page (`/account`) refunds that rent anytime: it closes every nonce account not
-  backing an open order (`SystemProgram.nonceWithdraw` of the full balance); the next order asks
-  for setup again.
-- **Remainders too small to wait for.** A fill can leave a sliver nobody will take (an ANSEM buy
-  filled all but 0.000042 ANSEM). So each order also signs a *near-full* payout, on the same nonce
-  as the full one, for everything but a remainder worth under $5 (at most 10% of the order; 1% if
-  the token has no USD price). Once only that much is left, the keeper sends it; the remainder
-  keeps resting, and the Account page offers to cancel it and withdraw (without advancing the
-  nonce, which may back another order by then). Orders are now one approval for three
-  transactions.
-- Partial fills stay in the market until the order fills completely, is cancelled, or the user
-  withdraws from the app. The UI shows them, with a one-click withdraw.
+- **Placing an order** creates token accounts, wraps SOL if needed, claims a Manifest seat, deposits
+  what the order locks (using what already waits in that market first), places it, and sends
+  everything else waiting there back to the wallet (SOL unwrapped).
+- **Fills** are credited by Manifest to the trader's balance inside the market, and only the owner's
+  signature can move them. A filled order shows as *Filled · withdraw* in Open orders (with a push
+  notification if they're on) until its owner collects it: with Withdraw, or by cancelling or
+  placing any order on that market.
+- **Partial fills** can be withdrawn while the order keeps resting. An order filled all but a sliver
+  nobody will take offers Collect, which cancels the rest and moves everything to the wallet.
+- **Cancelling or editing** also collects what's waiting in that market.
+
+Until December 29, 2026 each order also signed a durable-nonce *claim* that the keeper submitted
+when it filled, so proceeds arrived by themselves. Wallets warn about durable nonces, rightly: such a
+transaction never expires. It was removed. Orders placed with one keep it until they fill, are
+cancelled or are edited (the last two are ordinary transactions and discard it: a claim can't be sent
+without the keeper's signature). The **Account** page (`/account`) refunds the rent of the nonce
+accounts created back then (`SystemProgram.nonceWithdraw`), the one place that still touches a nonce.
 
 Verified against the real Manifest program on a local validator (`test/localnet-e2e.mjs` plus a
 UI test with a mock wallet):
 
-- a full fill pays out (sell and buy), and SOL proceeds arrive as native SOL;
-- a partial fill then cancel returns everything, and the stale claim is rejected;
-- later orders take a single approval;
-- an order that fills instantly still pays out;
-- cancelling one order doesn't take another order's partial proceeds.
+- a filled order (sell and buy) is withdrawn in full, and SOL proceeds arrive as native SOL;
+- a partial fill then cancel returns everything;
+- the next order uses what a filled one left, and returns the rest;
+- cancelling one order isn't mistaken for another's fill, and neither is cancelling elsewhere;
+- no order, cancel, edit or withdraw contains a nonce instruction;
+- orders placed with a claim still pay out by themselves.
 
 Bugs in Manifest's SDK this has to route around:
 
@@ -83,15 +76,15 @@ Bugs in Manifest's SDK this has to route around:
 
 As of October 4, 2026:
 
-- **Real-wallet behaviour.** Durable-nonce transactions signed via `signAllTransactions` passed
-  with a mock wallet. Phantom, Solflare and Backpack each still need a small real order: do they
-  warn, and do they keep the pre-signed nonce signature intact?
-- **Keeper needs SOL** (~0.00001 per claim). If it runs dry, claims wait and users fall back to
-  withdrawing manually.
+- **Proceeds wait for their owner.** A filled order's proceeds stay in the market until the user
+  withdraws them, so users have to come back (or turn notifications on).
+- **Keeper needs SOL** (~0.00001 per claim) while orders placed with a claim are still open. If it runs
+  dry, their owners withdraw by hand.
 - **Global orders.** Some Manifest liquidity is "global" (capital shared across markets) and may
   be unbacked at match time, so the book can overstate depth slightly.
-- **Custody posture.** The server stores pre-signed claims. A leaked claim can only ever pay its
-  own user, but treat the store as sensitive anyway.
+- **Custody posture.** The server stores the pre-signed claims of orders from before December 29,
+  2026 that are still open. A leaked claim can only ever pay its own user, but treat the store as
+  sensitive anyway.
 
 ## Layout
 
@@ -147,9 +140,9 @@ That's it. Notes:
   other provider works through `RPC_URL` / `WS_URL`. Every setting is described in
   [`.env.example`](.env.example).
 - **It trades on mainnet with real funds.** Orders you place locally are real Manifest orders.
-- **Automatic payouts.** On first start the backend creates a keeper keypair at `data/keeper.json`
-  and logs its address. Send it a little SOL (each payout costs ~0.00001 SOL in fees). Without SOL
-  your filled orders wait in the market and you collect them from the Account page instead.
+- **Keeper keypair.** On first start the backend creates one at `data/keeper.json`. It only pays the
+  fee for orders placed with a pre-signed claim (before December 29, 2026): a new install doesn't
+  need to fund it.
 - **Charts.** The app draws charts with TradingView's open-source
   [Lightweight Charts](https://github.com/tradingview/lightweight-charts). spotterminal.com uses
   TradingView's [Advanced Charts](https://www.tradingview.com/advanced-charts/) (drawing tools,
@@ -185,7 +178,7 @@ which older validators can't load) and, for the UI suites, Chrome.
 solana-test-validator --reset --ledger /tmp/ledger \
   --url https://api.mainnet-beta.solana.com \
   --clone-upgradeable-program MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms
-cd backend && node test/localnet-e2e.mjs   # order/claim/cancel mechanics
+cd backend && node test/localnet-e2e.mjs   # order/fill/withdraw/cancel mechanics
 cd frontend && npm run build:test && cd ../backend && node test/ui-e2e.mjs
                                             # the real UI in Chrome with a mock wallet (builds to dist-test, never dist)
 ```
@@ -202,7 +195,7 @@ and localnet-e2e reconciles the tax ledger against what SpotTerminal holds on ch
 
 ```bash
 cd backend && node test/tax-exports.test.mjs
-cd backend && node test/near-claim.test.mjs   # near-full payouts: allowance, amounts, keeper choices
+cd backend && node test/near-claim.test.mjs   # when the keeper counts an order as filled, and older orders' payouts
 ```
 
 The UI and transaction suites fail on any request that ends in "Something went wrong" (an internal error).

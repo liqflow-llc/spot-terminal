@@ -42,7 +42,6 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
   const [postOnly, setPostOnly] = useState(false);
   const [expiry, setExpiry] = useState(''); // seconds, '' = good till cancelled
   const [busy, setBusy] = useState(null);
-  const [setupPrompt, setSetupPrompt] = useState(null);
   const [riskPrompt, setRiskPrompt] = useState(null);
   const [reference, setReference] = useState(null); // { price, address }
   const seededFor = useRef(null);
@@ -182,23 +181,8 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
     if (!(p > 0) || !(a > 0)) return toast({ kind: 'error', title: 'Enter a price and amount' });
     setBusy(risky ? null : smart ? 'Finding the best price…' : 'Preparing…');
     try {
-      let prepared = await prepareChecked();
+      const prepared = await prepareChecked();
       if (!prepared) return;
-      if (prepared.step === 'setup') {
-        setBusy(null);
-        const ok = await new Promise(resolve => setSetupPrompt({ resolve, summary: prepared.summary }));
-        setSetupPrompt(null);
-        if (!ok) return;
-        // Built now rather than before the dialog: a transaction expires about a minute after it's
-        // prepared, and reading the dialog shouldn't use that time up.
-        setBusy('Preparing…');
-        const setupTx = await postJSON('/api/payout-accounts/setup', { wallet: publicKey.toBase58() });
-        setBusy('Approve setup in your wallet…');
-        const setup = await signAndSubmit(setupTx, signAllTransactions);
-        toast({ kind: 'success', title: 'Instant payouts enabled', link: explorerTx(setup.signature) });
-        setBusy('Preparing…');
-        prepared = await prepare(true); // any price warning was already confirmed above
-      }
       setBusy('Approve in your wallet…');
       const res = await signAndSubmit(prepared, signAllTransactions);
       if (res.swap) {
@@ -216,7 +200,7 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
         toast({
           kind: 'success',
           title: `${side === 'buy' ? 'Buy' : 'Sell'} order placed`,
-          message: `${formatAmount(a)} ${base.symbol} at ${price} ${quote.symbol}. Proceeds go to your wallet automatically when it fills.`,
+          message: `${formatAmount(a)} ${base.symbol} at ${price} ${quote.symbol}. When it fills, withdraw it from Open orders.`,
           link: explorerTx(res.signature),
         });
       }
@@ -314,7 +298,7 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
         <div><dt>You receive when filled</dt><dd className="num">{side === 'buy' ? `${formatAmount(a || 0)} ${base.symbol}` : `${formatAmount(total)} ${quote.symbol}`}</dd></div>
         <div><dt>Market price</dt><dd className="num" title="Jupiter's price across all Solana venues">{refPrice ? `${formatPrice(refPrice)} ${quote.symbol}` : '—'}</dd></div>
         <div><dt>Trading fee</dt><dd>0% <span className="muted">(Manifest)</span></dd></div>
-        <div><dt>Payout</dt><dd>Automatic, straight to your wallet</dd></div>
+        <div><dt>Payout</dt><dd>Withdraw in Open orders once filled</dd></div>
       </dl>
       </div>
       {noMarket && <div className="of-limit-overlay"><NoMarketNotice market={market} /></div>}
@@ -352,24 +336,6 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
             {side === 'buy' ? 'Sellers' : 'Buyers'} will happily fill this at your price, so it will likely execute right away
             {overpay ? <> and cost you about <strong>{formatAmount(overpay)} {quote.symbol}</strong> compared with the market</> : null}.
             This can&rsquo;t be undone once filled.
-          </p>
-        </Modal>
-      )}
-      {setupPrompt && (
-        <Modal
-          title="One-time refundable deposit"
-          onClose={() => setupPrompt.resolve(false)}
-          actions={(
-            <>
-              <button type="button" className="btn" onClick={() => setupPrompt.resolve(false)}>Not now</button>
-              <button type="button" className="btn primary" onClick={() => setupPrompt.resolve(true)}>Continue</button>
-            </>
-          )}
-        >
-          <p>
-            Your first order needs a one-time deposit of{' '}
-            <strong>{setupPrompt.summary?.depositSol ? `${setupPrompt.summary.depositSol.toFixed(4)} SOL` : 'a little SOL'}</strong>{' '}
-            to set up your account. Get it back anytime on the <Link to="/account" target="_blank">Account page</Link>.
           </p>
         </Modal>
       )}

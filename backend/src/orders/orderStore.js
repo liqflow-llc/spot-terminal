@@ -9,6 +9,10 @@ import { log } from '../log.js';
 
 const FILE = path.join(config.dataDir, 'orders.json');
 
+// Order statuses: placing -> open -> unclaimed (filled; its proceeds wait in the market until the
+// owner withdraws them) -> claimed (in the wallet). Also cancelled, expired, closed, failed,
+// replacing. 'claiming' and 'claim_failed' only happen to orders placed when orders still came
+// with a pre-signed automatic payout (`claimTx`, removed in December 2026).
 export const ACTIVE_STATUSES = new Set(['open', 'claiming']);
 // An expired order still holds its funds (and its payout account) until the owner withdraws it.
 const NONCE_HOLDING = new Set([...ACTIVE_STATUSES, 'expired', 'replacing']);
@@ -63,9 +67,9 @@ export class OrderStore {
         return [...this.orders.values()].filter(o => ACTIVE_STATUSES.has(o.status));
     }
 
-    addNonce(address, wallet) {
-        this.nonces.set(address, { wallet, createdAt: Date.now() });
-        this.save();
+    /** Filled orders whose proceeds still wait in the market. */
+    unclaimed() {
+        return [...this.orders.values()].filter(o => o.status === 'unclaimed');
     }
 
     removeNonce(address) {
@@ -79,20 +83,20 @@ export class OrderStore {
 
     /** Nonce accounts currently backing a live claim. */
     noncesInUse(wallet) {
-        return new Set(this.forWallet(wallet).filter(o => NONCE_HOLDING.has(o.status)).map(o => o.nonce));
+        return new Set(this.forWallet(wallet).filter(o => o.nonce && NONCE_HOLDING.has(o.status)).map(o => o.nonce));
     }
 }
 
 /**
- * Proceeds already sitting in a market seat that belong to this wallet's other live orders
- * (partial fills of resting orders, full fills awaiting their claim), in atoms.
+ * Proceeds already sitting in a market seat that this wallet's older orders' pre-signed payouts
+ * count on (partial fills of resting orders, full fills awaiting their claim), in atoms.
  */
 export function claimReservations(store, wallet, marketAddress, market, excludeOrderId) {
     const remaining = new Map([...market.bids(), ...market.asks()].map(o => [o.sequenceNumber.toString(), BigInt(o.numBaseAtoms.toString())]));
     const out = { base: 0n, quote: 0n };
     const excluded = excludeOrderId instanceof Set ? excludeOrderId : new Set([excludeOrderId]);
     for (const o of store.active()) {
-        if (o.wallet !== wallet || o.market !== marketAddress || excluded.has(o.id)) continue;
+        if (!o.claimTx || o.wallet !== wallet || o.market !== marketAddress || excluded.has(o.id)) continue;
         const total = BigInt(o.baseAtoms);
         const left = o.sequenceNumber && remaining.has(o.sequenceNumber) ? remaining.get(o.sequenceNumber) : 0n;
         const filled = total > left ? total - left : 0n;
@@ -101,4 +105,37 @@ export function claimReservations(store, wallet, marketAddress, market, excludeO
         else out.quote += left === 0n ? BigInt(o.claimAtoms) : quoteForBase(o.mantissa, o.exponent, filled, false);
     }
     return out;
+}
+
+/** What `atoms` base atoms of an order's fills are worth in the token it receives, in atoms. */
+const proceedsFor = (order, atoms) => (order.isBid ? atoms : quoteForBase(order.mantissa, order.exponent, atoms, false));
+
+/**
+ * Proceeds in a market seat that belong to the wallet's orders without a pre-signed payout:
+ * filled, and not collected by the owner yet, in atoms.
+ */
+export function waitingProceeds(store, wallet, marketAddress, market, excludeOrderId = null) {
+    const left = new Map([...market.bids(), ...market.asks()].map(o => [o.sequenceNumber.toString(), BigInt(o.numBaseAtoms.toString())]));
+    const out = { base: 0n, quote: 0n };
+    for (const o of store.forWallet(wallet)) {
+        if (o.claimTx || o.market !== marketAddress || o.id === excludeOrderId) continue;
+        if (o.status !== 'open' && o.status !== 'unclaimed') continue;
+        // Off the book but not judged yet: only count what was seen filling.
+        const filled = o.status === 'unclaimed' ? BigInt(o.baseAtoms)
+            : left.has(o.sequenceNumber) ? BigInt(o.baseAtoms) - left.get(o.sequenceNumber) : BigInt(o.filledAtoms || '0');
+        const waiting = filled - BigInt(o.collectedAtoms || '0');
+        if (waiting <= 0n) continue;
+        if (o.isBid) out.base += waiting; else out.quote += proceedsFor(o, waiting);
+    }
+    return out;
+}
+
+/**
+ * The least the seat must hold for an order that left the book to have filled (rather than been
+ * cancelled somewhere else): its uncollected proceeds, less what rounding can take off each fill.
+ */
+export function fullFillProceeds(order) {
+    const expected = proceedsFor(order, BigInt(order.baseAtoms) - BigInt(order.collectedAtoms || '0'));
+    const slack = expected / 1000n + 10n;
+    return expected > slack ? expected - slack : 1n;
 }

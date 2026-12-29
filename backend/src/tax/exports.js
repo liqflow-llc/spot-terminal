@@ -49,7 +49,7 @@ const DESCRIBE = {
     claim: 'filled order paid out',
     cancel: 'cancelled order, funds returned',
     cancelAll: 'cancelled orders, funds returned',
-    withdraw: 'leftover funds withdrawn',
+    withdraw: 'order proceeds withdrawn',
     closePayout: 'payout-account rent refunded',
     closeAccount: 'account closed, rent refunded',
 };

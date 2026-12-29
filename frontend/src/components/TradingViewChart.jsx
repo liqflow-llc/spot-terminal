@@ -204,7 +204,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   function drawOrders(chart) {
     const here = (orders || []).filter(o => o.market === address);
     const open = new Map(here.filter(o => LINE_STATUSES.has(o.status)).map(o => [o.id, o]));
-    const filled = new Map(here.filter(o => o.status === 'claimed').map(o => [o.id, o]));
+    const filled = new Map(here.filter(o => o.status === 'claimed' || o.status === 'unclaimed').map(o => [o.id, o]));
     const removeEntity = (id) => { try { chart.removeEntity(id); } catch { /* already gone */ } };
 
     for (const [id, entry] of linesRef.current) {
@@ -247,7 +247,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       const holder = { address, entityId: null };
       fillsRef.current.set(o.id, holder);
       const buy = o.side === 'buy';
-      chart.createShape({ time: Math.floor((o.claimedAt || o.updatedAt || o.createdAt) / 1000), price: o.price }, {
+      chart.createShape({ time: Math.floor((o.filledAt || o.claimedAt || o.updatedAt || o.createdAt) / 1000), price: o.price }, {
         shape: buy ? 'arrow_up' : 'arrow_down',
         text: `${buy ? 'Bought' : 'Sold'} ${formatQty(o.size)}`,
         lock: true,

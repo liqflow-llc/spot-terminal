@@ -1,5 +1,8 @@
-// Submits users' pre-signed claims as soon as their orders have fully filled.
+// Watches open orders: records their fills, and notices when they fill, expire or leave the book.
+// A filled order's proceeds wait in the market until its owner withdraws them ('unclaimed').
 //
+// Orders placed before December 2026 came with a pre-signed payout; for those that are still open,
+// it is submitted as soon as they have fully filled.
 // The keeper only ever adds its fee-payer signature to a transaction the user already signed;
 // that transaction withdraws to the user's own token account, so the keeper cannot redirect funds.
 import fs from 'fs';
@@ -7,26 +10,28 @@ import { EventEmitter } from 'events';
 import { Keypair, PublicKey, Transaction } from '@solana/web3.js';
 import { connection } from '../solana.js';
 import { config } from '../config.js';
-import { claimReservations } from './orderStore.js';
+import { claimReservations, fullFillProceeds, waitingProceeds } from './orderStore.js';
 import { placedSequenceNumber, takerFill } from './sequence.js';
 import { recordFill } from './ledger.js';
 import { errorDetail, log, short } from '../log.js';
 
 const SWEEP_MS = 20_000;
 const MAX_CLAIM_ATTEMPTS = 5;
+// A remainder this small (1/1000 of the order) won't be taken by anyone: tell the owner to collect.
+const DUST_DIVISOR = 1000n;
 
 export function loadKeeperKeypair() {
     if (!fs.existsSync(config.keeperKeypairPath)) {
         const kp = Keypair.generate();
         fs.mkdirSync(config.dataDir, { recursive: true });
         fs.writeFileSync(config.keeperKeypairPath, JSON.stringify([...kp.secretKey]), { mode: 0o600 });
-        log.info('keeper', 'generated_keypair', { feePayer: kp.publicKey.toBase58(), note: 'send it a little SOL to turn on automatic payouts' });
+        log.info('keeper', 'generated_keypair', { feePayer: kp.publicKey.toBase58(), note: 'only used to pay out orders placed before pre-signed payouts were removed' });
         return kp;
     }
     return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(config.keeperKeypairPath, 'utf8'))));
 }
 
-/** Emits 'claimed', 'expired', 'closed' and 'claim_failed' with the order (for notifications). */
+/** Emits 'filled', 'almostFilled', 'claimed', 'expired', 'closed' and 'claim_failed' with the order (for notifications). */
 export class Keeper extends EventEmitter {
     constructor({ markets, store, keypair, ledger = null }) {
         super();
@@ -70,6 +75,20 @@ export class Keeper extends EventEmitter {
             }
         }
         for (const m of marketsWithOrders) this.checkMarket(m);
+        this.settleWithdrawnElsewhere();
+    }
+
+    /** Filled orders whose proceeds have left the market without us (withdrawn through another app). */
+    settleWithdrawnElsewhere() {
+        for (const order of this.store.unclaimed()) {
+            const market = this.markets.get(order.market);
+            // Only judge on market data newer than the fill (every market is re-scanned each minute).
+            if (!market || (this.markets.dataSlots?.get(order.market) ?? 0) <= (order.filledSlot ?? 0)) continue;
+            const wallet = new PublicKey(order.wallet);
+            if (market.hasSeat(wallet) && BigInt(market.getWithdrawableBalanceAtoms(wallet, order.proceedsIsBase).toString()) > 0n) continue;
+            this.store.update(order.id, { status: 'claimed', claimedAt: Date.now() });
+            log.info('keeper', 'collected_elsewhere', { order: order.id, wallet: short(order.wallet), market: short(order.market) });
+        }
     }
 
     /** Find a placed order's missing sequence number (the RPC lagged when it was placed). */
@@ -112,8 +131,15 @@ export class Keeper extends EventEmitter {
                 const filled = BigInt(order.baseAtoms) - BigInt(onBook.numBaseAtoms.toString());
                 if (filled > BigInt(order.filledAtoms || '0')) recordFill({ ledger: this.ledger, store: this.store, order, filledAtoms: filled });
             }
-            // All but a remainder too small to wait for has filled: send the near-full payout.
             const left = onBook ? BigInt(onBook.numBaseAtoms.toString()) : 0n;
+            if (!order.claimTx && !expired && onBook) {
+                if (left > 0n && left * DUST_DIVISOR <= BigInt(order.baseAtoms) && !order.almostFilledAt) {
+                    this.store.update(order.id, { almostFilledAt: Date.now() });
+                    this.emit('almostFilled', this.store.get(order.id));
+                }
+                continue;
+            }
+            // All but a remainder too small to wait for has filled: send the near-full payout.
             const nearlyFilled = !expired && onBook && order.nearClaimTx && left <= BigInt(order.dustBaseAtoms);
             if (!expired && onBook && !nearlyFilled) continue;
 
@@ -124,10 +150,13 @@ export class Keeper extends EventEmitter {
             // The seat may also hold the wallet's other orders' proceeds; those don't count as a
             // fill of this one (e.g. right after the user cancelled it).
             const reserved = claimReservations(this.store, order.wallet, marketAddress, market, order.id);
-            const free = balance - (order.proceedsIsBase ? reserved.base : reserved.quote);
-            if (nearlyFilled) {
+            const waiting = waitingProceeds(this.store, order.wallet, marketAddress, market, order.id);
+            const free = balance - (order.proceedsIsBase ? reserved.base + waiting.base : reserved.quote + waiting.quote);
+            if (!order.claimTx && free >= fullFillProceeds(order)) {
+                this.markFilled(order);
+            } else if (nearlyFilled) {
                 if (free >= BigInt(order.nearClaimAtoms)) this.submitClaim(order, { remaining: left });
-            } else if (free >= BigInt(order.claimAtoms)) {
+            } else if (order.claimTx && free >= BigInt(order.claimAtoms)) {
                 this.submitClaim(order);
             } else if (expired) {
                 // Manifest keeps an expired order's funds locked until its owner cancels it, which
@@ -145,6 +174,14 @@ export class Keeper extends EventEmitter {
                 this.emit('closed', this.store.get(order.id));
             }
         }
+    }
+
+    /** Filled completely: its proceeds wait in the market until the owner withdraws them. */
+    markFilled(order) {
+        recordFill({ ledger: this.ledger, store: this.store, order, filledAtoms: order.baseAtoms });
+        this.store.update(order.id, { status: 'unclaimed', filledAt: Date.now(), filledSlot: this.markets.slot });
+        log.info('keeper', 'filled', { order: order.id, wallet: short(order.wallet), market: short(order.market) });
+        this.emit('filled', this.store.get(order.id));
     }
 
     /** @param remaining base atoms still resting: the near-full payout, leaving them on the book */

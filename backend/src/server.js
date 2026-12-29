@@ -146,6 +146,24 @@ keeper.on('claimed', (o) => {
         url: `/trade/${o.market}`, tag: o.id,
     }).catch(() => {});
 });
+keeper.on('filled', (o) => {
+    if (!o) return;
+    const w = orderWords(o);
+    notifier.send(o.wallet, {
+        title: `${o.side === 'buy' ? 'Buy' : 'Sell'} order filled`,
+        body: `${o.side === 'buy' ? 'Bought' : 'Sold'} ${w.size} ${w.base} at ${w.price} ${w.quote}. Tap Withdraw to move it to your wallet.`,
+        url: `/trade/${o.market}`, tag: o.id,
+    }).catch(() => {});
+});
+keeper.on('almostFilled', (o) => {
+    if (!o) return;
+    const w = orderWords(o);
+    notifier.send(o.wallet, {
+        title: `${o.side === 'buy' ? 'Buy' : 'Sell'} order filled`,
+        body: `Your ${o.side} of ${w.size} ${w.base} at ${w.price} ${w.quote} filled, except a remainder too small for anyone to take. Tap Collect to move it to your wallet.`,
+        url: `/trade/${o.market}`, tag: o.id,
+    }).catch(() => {});
+});
 keeper.on('expired', (o) => {
     if (!o) return;
     const w = orderWords(o);
@@ -161,7 +179,7 @@ for (const event of ['claim_failed', 'closed']) {
         const w = orderWords(o);
         notifier.send(o.wallet, {
             title: 'Your order needs attention',
-            body: `Your ${o.side} of ${w.size} ${w.base} at ${w.price} couldn't pay out automatically. Withdraw it from the Balances tab.`,
+            body: `Your ${o.side} of ${w.size} ${w.base} at ${w.price} left the book without filling completely. Withdraw what's in the market from the Balances tab.`,
             url: `/trade/${o.market}`, tag: o.id,
         }).catch(() => {});
     });
@@ -649,8 +667,7 @@ app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
 // The chain is the record of what's open: every Manifest market lists each resting order with
 // its trader. Orders of this wallet that this server has no record of (placed through another
 // SpotTerminal, another app, or with this server's data lost) are listed from there, marked
-// `source: 'chain'`: they can be cancelled, but have no automatic payout (that's a transaction
-// the wallet pre-signed for the server that placed the order).
+// `source: 'chain'`: they can be cancelled here.
 const SEAT_CACHE_MS = 60_000;
 const seatCache = new Map(); // wallet -> { at, markets: [address] }
 function seatMarkets(walletPk) {
@@ -889,7 +906,6 @@ app.post('/api/push/status', rateLimit('account', 40, 60_000), handle(async ({ w
 const quoteLimit = rateLimit('quote', 40, 60_000);
 app.post('/api/swap/quote', quoteLimit, handle(async body => (await orders.quoteSwap(body)).summary));
 app.post('/api/swap/prepare', writeLimit, handle(body => orders.prepareSwap(body)));
-app.post('/api/payout-accounts/setup', writeLimit, handle(body => orders.prepareSetup(body)));
 app.post('/api/payout-accounts/close', writeLimit, handle(body => orders.prepareCloseAccount(body)));
 app.post('/api/tx/abandon', writeLimit, handle(body => orders.abandon(body)));
 app.post('/api/tx/submit', writeLimit, handle(body => orders.submit(body)));
@@ -1011,11 +1027,10 @@ app.get('/api/tax/export', rateLimit('tax', 30, 60_000), (req, res) => {
 });
 
 // Everything the wallet has sitting in Manifest markets (fill proceeds and leftovers wait in the
-// trader's seat until paid out or withdrawn), for the Account page. `free` is what a withdraw
-// can take now: the rest is held for open orders' automatic payouts. `collectOrderId`: an order
-// to cancel to collect everything: an open one filled all but a sliver whose payout can't run
-// (orders placed before near-full payouts existed), or the remainder an order left resting
-// after its near-full payout.
+// trader's seat until withdrawn), for the Account page. `free` is what a withdraw can take now:
+// the rest is held for older orders' pre-signed payouts. `collectOrderId`: an order to cancel to
+// collect everything: an open one filled all but a sliver, or the remainder an older order left
+// resting after its near-full payout.
 const DUST_LEFT = 0.001;
 app.get('/api/account/funds', rateLimit('account', 40, 60_000), (req, res) => {
     let walletPk;
@@ -1100,7 +1115,7 @@ const logHealth = async () => {
         // An unfunded keeper is a choice (a local install, say): payouts are then collected by hand.
         // Running low after being funded is what needs attention.
         if (lamports === 0) {
-            if (!keeperUnfundedNoted) log.info('keeper', 'unfunded', { feePayer: keeperKeypair.publicKey.toBase58(), note: 'automatic payouts are off until this wallet has a little SOL; filled orders can be collected from the Account page' });
+            if (!keeperUnfundedNoted) log.info('keeper', 'unfunded', { feePayer: keeperKeypair.publicKey.toBase58(), note: 'only needed to pay out orders placed before pre-signed payouts were removed' });
             keeperUnfundedNoted = true;
         } else if (lamports != null && lamports < 0.05e9) {
             log.error('keeper', 'LOW_BALANCE', { sol: (lamports / 1e9).toFixed(4), feePayer: keeperKeypair.publicKey.toBase58() });
@@ -1141,11 +1156,11 @@ app.get(/^\/api\/ipfs\/(.+)$/, rateLimit('icons', 600, 60_000), async (req, res)
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
-const DEFAULT_DESCRIPTION = 'Trade Solana tokens on on-chain order books with zero trading fees. Limit orders pay out to your wallet automatically; market orders get the best price across Solana.';
+const DEFAULT_DESCRIPTION = 'Trade Solana tokens on on-chain order books with zero trading fees. Limit orders cost no fees; market orders get the best price across Solana.';
 const PAGE_TITLES = { '/account': 'Account', '/terms': 'Terms of Service', '/privacy': 'Privacy Policy' };
 const PAGE_DESCRIPTIONS = {
-    '/account': 'Manage your connected Solana wallet, automatic payout accounts, refundable setup deposit, order history, and tax exports on SpotTerminal.',
-    '/terms': 'Terms of Service for SpotTerminal, covering non-custodial Solana order book trading on Manifest, automatic payouts, refundable setup deposits, fees, and limitation of liability.',
+    '/account': 'Withdraw filled orders to your Solana wallet, and manage notifications, order history and tax exports on SpotTerminal.',
+    '/terms': 'Terms of Service for SpotTerminal, covering non-custodial Solana order book trading on Manifest, withdrawing filled orders, fees, and limitation of liability.',
     '/privacy': 'Privacy Policy for SpotTerminal. No accounts, no email addresses, no cookies, and no advertising or cross-site tracking.',
 };
 // Pages search engines shouldn't list: personal (account) or a redirect (old orderbook links).
@@ -1252,7 +1267,7 @@ function pageMeta(req, { found = true } = {}) {
         const change = v.change24h != null ? `${v.change24h >= 0 ? '+' : ''}${(v.change24h * 100).toFixed(2)}% 24h` : null;
         return {
             title: `${v.symbol}${price ? ` ${price}` : ''} · ${brand}`,
-            description: `Trade ${v.base.name || v.base.symbol} (${v.symbol}) on Solana order books${price ? `: ${[price, change].filter(Boolean).join(', ')}` : ''}. Zero trading fees; limit orders pay out to your wallet automatically.`,
+            description: `Trade ${v.base.name || v.base.symbol} (${v.symbol}) on Solana order books${price ? `: ${[price, change].filter(Boolean).join(', ')}` : ''}. Zero trading fees, straight from your own wallet.`,
         };
     }
     const pair = req.path.match(/^\/trade\/(.+)$/)?.[1];
@@ -1304,7 +1319,7 @@ function seoPayload(req) {
             + `<div class="market-about-main">`
             + `<h1>${escapeHtml(name)} (${escapeHtml(v.symbol)}) order book on Solana</h1>`
             + (facts.length ? `<p class="market-about-summary">${escapeHtml(facts.join('; '))}.</p>` : '')
-            + `<p class="market-about-desc">Trade ${escapeHtml(name)} (${escapeHtml(v.base.symbol)}) against ${escapeHtml(quoteName)} (${escapeHtml(v.quote.symbol)}) on a Solana on-chain order book with zero trading fees. Limit orders on ${escapeHtml(config.brand)} run on Manifest and settle directly to your wallet when they fill.</p>`
+            + `<p class="market-about-desc">Trade ${escapeHtml(name)} (${escapeHtml(v.base.symbol)}) against ${escapeHtml(quoteName)} (${escapeHtml(v.quote.symbol)}) on a Solana on-chain order book with zero trading fees. Limit orders on ${escapeHtml(config.brand)} run on Manifest; when one fills, you withdraw it to your wallet.</p>`
             + `<dl class="market-about-facts">`
             + `<div><dt>Base token</dt><dd>${escapeHtml(name)} (${escapeHtml(v.base.symbol)})</dd></div>`
             + `<div><dt>Token mint</dt><dd class="mono"><a href="https://solscan.io/token/${escapeHtml(v.base.mint)}" target="_blank" rel="noreferrer">${escapeHtml(v.base.mint)}</a></dd></div>`
@@ -1350,8 +1365,8 @@ function seoPayload(req) {
             + `<p>${brand} is operated by LiqFlow LLC, a Florida limited liability company. These Terms govern your use of ${brand} and its API.</p>`
             + `<h2>Non-custodial order book interface</h2>`
             + `<p>${brand} shows public on-chain order books and prepares transactions for your own Solana wallet to sign. Orders are placed on Manifest, an independent on-chain order book program on Solana. ${brand} never takes custody of your funds, is not an exchange or broker, and provides no financial, trading, legal, or tax advice.</p>`
-            + `<h2>Automatic payouts, setup deposit, and fees</h2>`
-            + `<p>When you place a limit order, your wallet signs a payout transaction that can only move proceeds to your own wallet; the keeper submits it on a best-effort basis when the order fills, and you can always withdraw directly from Manifest. Your first order funds refundable Solana network rent for payout accounts controlled by your wallet. ${brand} charges zero trading fees; you pay Solana network fees and rent.</p>`
+            + `<h2>Filled orders and fees</h2>`
+            + `<p>When a limit order fills, its proceeds wait in your balance on Manifest until you withdraw them to your wallet; only your own signature can move them. ${brand} charges zero trading fees; you pay Solana network fees and rent.</p>`
             + `<h2>Risks, warranties, and liability</h2>`
             + `<p>Digital asset trading carries substantial risk of loss and tokens are not vetted. The Service is provided as is with no warranty, liability is limited to US$100 to the fullest extent permitted by law, and these Terms are governed by the laws of Florida, USA. Contact: <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
             + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
@@ -1365,7 +1380,7 @@ function seoPayload(req) {
             + `<h1>Privacy Policy</h1>`
             + `<p>${brand} is operated by LiqFlow LLC, a Florida limited liability company. There are no accounts, no email addresses, and no cookies. Nothing is sold or shared for advertising.</p>`
             + `<h2>What is collected</h2>`
-            + `<p>When you connect a wallet, your public Solana wallet address is used to show balances, orders, and payout accounts and to prepare transactions for you to sign. When you place, cancel, or settle an order, the server stores the order details, signed payout transaction, payout account references, and fill history used for your tax reports. Optional push notifications store your browser push endpoint until you turn notifications off. Standard web server access logs are kept for 14 days, and cookieless aggregate visit counts are collected via Cloudflare Web Analytics and Plausible Analytics.</p>`
+            + `<p>When you connect a wallet, your public Solana wallet address is used to show balances and orders and to prepare transactions for you to sign. When you place, cancel, or settle an order, the server stores the order details, the transactions involved, and the fill history used for your tax reports. For orders placed before 29 December 2026 it also keeps their signed payout transaction and payout account references. Optional push notifications store your browser push endpoint until you turn notifications off. Standard web server access logs are kept for 14 days, and cookieless aggregate visit counts are collected via Cloudflare Web Analytics and Plausible Analytics.</p>`
             + `<h2>Your rights and security</h2>`
             + `<p>Private keys and seed phrases never reach ${brand}. Browser localStorage is used only for wallet reconnection, starred markets, theme, quote filter, and TradingView chart preferences. For privacy requests or deletion of off-chain wallet records once open orders are closed, email <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
             + `<p><a href="/terms">Terms of Service</a> · <a href="/">All Solana order books</a></p>`

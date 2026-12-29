@@ -94,7 +94,7 @@ export default function AccountPage() {
       const res = await signAndSubmit(prepared, signAllTransactions);
       toast({
         kind: 'success',
-        title: `Account closed: refunded ${sol(res.refundedSol)}`,
+        title: res.refundedSol > 0 ? `Account closed: refunded ${sol(res.refundedSol)}` : 'Account closed',
         message: res.cancelled ? `${res.cancelled} open order${res.cancelled === 1 ? ' was' : 's were'} cancelled and the funds returned to your wallet.` : undefined,
         link: explorerTx(res.signature),
       });
@@ -139,9 +139,9 @@ export default function AccountPage() {
         <h1>Account</h1>
 
         <section className="account-card">
-          <h2>Partially filled orders</h2>
+          <h2>Waiting in markets</h2>
           <p className="muted">
-            Filled orders pay out to your wallet automatically. What a partly filled order has bought or sold so far waits here.
+            What your orders have bought or sold waits here until you withdraw it to your wallet. Only you can move it.
           </p>
           {!wallet ? (
             <div className="account-connect">
@@ -173,7 +173,7 @@ export default function AccountPage() {
                             {busy === `funds:${m.market}` ? '…' : m.collectOrderId ? 'Collect' : 'Withdraw'}
                           </button>
                         ) : (
-                          <span className="muted small" title="Held for your open order's automatic payout">Paid out when the order fills</span>
+                          <span className="muted small" title="Held for the automatic payout this older order was placed with">Paid out when the order fills</span>
                         )}
                       </td>
                     </tr>
@@ -184,7 +184,7 @@ export default function AccountPage() {
           )}
           {funds?.some(m => m.collectOrderId) && (
             <p className="muted small">
-              Collect cancels a leftover too small to fill (under $5) and moves everything to your wallet.
+              Collect cancels a leftover too small for anyone to fill and moves everything to your wallet.
             </p>
           )}
 
@@ -192,9 +192,8 @@ export default function AccountPage() {
             <>
               <h3>Payout accounts</h3>
               <p className="muted small">
-                Two small accounts your wallet controls, set up with your first order. They hold no tokens: each
-                one lets a filled order&apos;s pre-signed payout run without you. Their SOL is refundable rent
-                (below).
+                No longer used for new orders. They were set up when orders came with a pre-signed payout, hold no
+                tokens, and your wallet controls them. Get their SOL rent back below.
               </p>
               <ul className="payout-list">
                 {payout.accounts.map(a => (
@@ -216,8 +215,8 @@ export default function AccountPage() {
         <section className="account-card">
           <h2>Notifications</h2>
           <p className="muted">
-            Get a notification on this device when an order fills and is paid out, expires, or needs
-            you to withdraw. Works with the site closed.
+            Get a notification on this device when an order fills and is ready to withdraw, or expires.
+            Works with the site closed.
           </p>
           {!wallet ? (
             <div className="account-connect">
@@ -277,9 +276,10 @@ export default function AccountPage() {
             limit order fill is a trade at your order&apos;s price.
           </p>
           <p className="muted small">
-            That includes the payout accounts&apos; rent: it isn&apos;t spent, it moves to an account you control and comes
-            back when you close it, so it&apos;s a non-taxable transfer both ways (only network fees are a cost). There&apos;s
-            no need to add the payout accounts to your tax app as wallets; that would count the rent twice.
+            If you traded when orders used payout accounts, that includes their rent: it isn&apos;t spent, it moves to an
+            account you control and comes back when you close it, so it&apos;s a non-taxable transfer both ways (only network
+            fees are a cost). There&apos;s no need to add the payout accounts to your tax app as wallets; that would count
+            the rent twice.
           </p>
           {!wallet ? (
             <div className="account-row">Connect your wallet to download your reports.</div>
@@ -330,8 +330,9 @@ export default function AccountPage() {
         <section className="account-card">
           <h2>Close account and refund SOL rent</h2>
           <p className="muted">
-            Your payout accounts (they send filled orders straight to your wallet) hold a small SOL rent.
-            Closing your account refunds it. Your next order sets them up again.
+            New orders need no deposit. If you placed orders before 29 December 2026, your payout accounts still hold
+            a small SOL rent: closing your account refunds it. Your wallet may warn about a nonce, because that&apos;s
+            what these accounts are.
           </p>
 
           {!wallet && (
@@ -348,7 +349,7 @@ export default function AccountPage() {
             count === 0 && openOrders === 0 ? (
               scanning
                 ? <div className="account-row"><span className="spinner" /> Looking for your account on the blockchain…</div>
-                : <div className="account-row">Nothing to close. Your account is set up with your first order.</div>
+                : <div className="account-row">Nothing to close or refund.</div>
             ) : (
               <>
                 {openOrders > 0 && (
@@ -360,7 +361,7 @@ export default function AccountPage() {
                   disabled={!!busy}
                   onClick={() => (openOrders > 0 ? setConfirming(true) : closeAccount())}
                 >
-                  {busy || `Close account and refund ${sol(payout.totalSol)}`}
+                  {busy || (count > 0 ? `Close account and refund ${sol(payout.totalSol)}` : 'Close account')}
                 </button>
               </>
             )
@@ -380,8 +381,8 @@ export default function AccountPage() {
             )}
           >
             <p>
-              This cancels your <strong>{ordersText}</strong>, returns their funds to your wallet and refunds{' '}
-              <strong>{sol(payout?.totalSol)}</strong> of rent.
+              This cancels your <strong>{ordersText}</strong> and returns their funds to your wallet
+              {count > 0 && <> and refunds <strong>{sol(payout.totalSol)}</strong> of rent</>}.
             </p>
           </Modal>
         )}

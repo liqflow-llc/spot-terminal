@@ -331,9 +331,12 @@ export class ChainHistory {
     async scanCancelledFills(wallet) {
         const s = this.state(wallet);
         const placedAt = new Map(), todo = [];
+        // Placements first: block times are whole seconds, so a cancel can tie with its placement.
+        for (const item of s.items) {
+            for (const m of item.manifest || []) for (const p of m.placed) placedAt.set(`${m.market}:${p.seq}`, item.sig);
+        }
         for (const item of [...s.items].sort((a, b) => a.time - b.time)) {
             for (const m of item.manifest || []) {
-                for (const p of m.placed) placedAt.set(`${m.market}:${p.seq}`, item.sig);
                 for (const seq of m.cancels) {
                     const key = `${m.market}:${seq}`;
                     if (placedAt.has(key) && !s.fills[key]) todo.push({ key, market: m.market, seq, from: placedAt.get(key), to: item.sig });

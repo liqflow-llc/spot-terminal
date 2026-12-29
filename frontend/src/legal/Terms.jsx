@@ -8,7 +8,7 @@ import './Legal.css';
 
 // Terms of Service, modelled on LiqFlow's (liq-heatmap/frontend/src/pages/Terms.jsx) and adapted
 // to what this app does: a non-custodial interface that builds transactions for the user's
-// wallet to sign, plus the automatic-payout service, the setup deposit and market creation.
+// wallet to sign, plus market creation.
 //
 // NOT legal advice and not reviewed by a lawyer.
 
@@ -68,26 +68,25 @@ export default function Terms() {
             and any resulting gains or losses.</li>
         </ul>
 
-        <h2>4. Automatic payouts</h2>
+        <h2>4. Filled orders</h2>
         <p>
-          When you place an order, your wallet also signs a payout transaction that can only move
-          that order&apos;s proceeds from Manifest to <strong>your own wallet</strong>. A service I run
-          (the &ldquo;keeper&rdquo;) submits it when the order fully fills and pays its network fee.
-          Cancelling an order voids its payout transaction.
+          When an order fills, what it bought or sold waits in your balance on Manifest until you
+          withdraw it to <strong>your own wallet</strong>, from the Open orders or Balances tab or the{' '}
+          <Link to="/account">Account page</Link>. Only a transaction signed by your wallet can move
+          it. Cancelling an order, or placing another one on the same market, also collects what is
+          waiting there.
         </p>
-        <ul>
-          <li>Payouts are <strong>best effort</strong>. They can be delayed or fail, for example if
-            the Service is down, the network is congested, or the order is only partly filled.</li>
-          <li>Your funds never depend on the keeper: anything left in a market can always be
-            withdrawn by you with your own wallet, from the Balances tab.</li>
-        </ul>
 
-        <h2>5. The setup deposit</h2>
+        <h2>5. Orders placed before 29 December 2026</h2>
         <p>
-          Your first order creates small payout accounts that your wallet controls, funded with a
-          refundable SOL deposit (network rent). I never hold it. You can get it back at any time by
-          closing your account on the <Link to="/account">Account page</Link>, which also cancels any
-          open orders and returns their funds to your wallet.
+          Until then, placing an order also signed a payout transaction, which can only move that
+          order&apos;s proceeds to your own wallet, and created small payout accounts that your wallet
+          controls, funded with a refundable SOL deposit (network rent). For orders from then that are
+          still open, a service I run submits the payout when the order fully fills, on a{' '}
+          <strong>best-effort</strong> basis; if it can&apos;t, you withdraw the proceeds yourself.
+          Cancelling or editing the order discards its payout. You can get the deposit back at any
+          time by closing your account on the Account page, which also cancels any open orders and
+          returns their funds to your wallet.
         </p>
 
         <h2>6. Creating markets, and the tokens you trade</h2>

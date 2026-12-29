@@ -71,6 +71,7 @@ const { OrderStore } = await import('../src/orders/orderStore.js');
 const { OrderService, UserError } = await import('../src/orders/orderService.js');
 const { Keeper, loadKeeperKeypair } = await import('../src/orders/keeper.js');
 const { Ledger } = await import('../src/orders/ledger.js');
+const { assertNoNonce, makeLegacy } = await import('./lib/legacyOrder.mjs');
 
 async function airdrop(pk, sol) {
     await connection.confirmTransaction(await connection.requestAirdrop(pk, sol * LAMPORTS_PER_SOL), 'confirmed');
@@ -185,11 +186,8 @@ const walletState = async () => ({
 });
 
 async function placeOrder(params) {
-    let prepared = await service.prepareOrder({ wallet, ...params });
-    if (prepared.step === 'setup') {
-        await submit(await service.prepareSetup({ wallet }));
-        prepared = await service.prepareOrder({ wallet, ...params });
-    }
+    const prepared = await service.prepareOrder({ wallet, ...params });
+    assertNoNonce(prepared);
     return store.get((await submit(prepared)).orderId);
 }
 
@@ -207,6 +205,9 @@ async function takerBuys(market, quoteAtoms) {
 
 const baseBalance = async (owner = maker.publicKey) => BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(BASE, owner))).value.amount);
 
+const withdraw = async () => submit(await service.prepareWithdraw({ wallet, market: mBQ }));
+const legacy = (order) => makeLegacy({ connection, store, ledger, order, owner: maker, keeper });
+
 let failures = 0;
 async function test(name, fn) {
     console.log(`\n▶ ${name}`);
@@ -220,13 +221,6 @@ async function test(name, fn) {
 }
 
 // ---------- slow approval: longer than a blockhash lives ----------
-
-await test('Setup approved after its blockhash expired (the reported bug): clear message, nothing created; a fresh one works', async () => {
-    await expectExpired(await service.prepareSetup({ wallet }), walletState);
-    assert.equal(store.noncesFor(wallet).length, 0);
-    await submit(await service.prepareSetup({ wallet }));
-    assert.equal(store.noncesFor(wallet).length, 2, 'payout accounts created');
-});
 
 let open1;
 await test('Order approved too slowly: clear message, no order; a fresh one works', async () => {
@@ -301,80 +295,58 @@ await test('The same approval submitted twice (double click, retry): one order, 
 
 // ---------- the chain changes between prepare and approval ----------
 
-await test('Order fills before its cancel is approved: clear message, order stays filled and paid', async () => {
+await test('Order fills before its cancel is approved: clear message, order stays filled', async () => {
     const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '2' });
     const cancel = await service.prepareCancel({ wallet, orderId: order.id });
     await takerBuys(mBQ, 5_000_000n);
-    await waitFor(() => store.get(order.id).status === 'claimed', 'keeper pays out');
+    await waitFor(() => store.get(order.id).status === 'unclaimed', 'keeper notices the fill');
     await expectUserError(submit(cancel), /can't go through anymore|changed/);
-    assert.equal(store.get(order.id).status, 'claimed', 'not overwritten by the failed cancel');
+    assert.equal(store.get(order.id).status, 'unclaimed', 'not overwritten by the failed cancel');
+    await withdraw();
+    assert.equal(store.get(order.id).status, 'claimed');
 });
 
 await test('Order fills before its edit is approved: clear message, nothing changed', async () => {
     const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '2' });
     const edit = await service.prepareEdit({ wallet, orderId: order.id, price: '2.2', size: '2' });
     await takerBuys(mBQ, 5_000_000n);
-    await waitFor(() => store.get(order.id).status === 'claimed', 'keeper pays out');
-    await expectUserError(submit(edit), /claimed now|can't go through anymore/);
-    assert.equal(store.get(order.id).status, 'claimed');
+    await waitFor(() => store.get(order.id).status === 'unclaimed', 'keeper notices the fill');
+    await expectUserError(submit(edit), /unclaimed now|can't go through anymore|already filled/);
+    assert.equal(store.get(order.id).status, 'unclaimed');
 });
 
-await test('The RPC lags right after an order is placed (no sequence number yet): the keeper looks it up and still pays out', async () => {
+await test('The RPC lags right after an order is placed (no sequence number yet): the keeper looks it up and still notices the fill', async () => {
     const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '2' });
     const seq = order.sequenceNumber;
     assert.ok(seq, 'normally known straight away');
     store.update(order.id, { sequenceNumber: null }); // what a lagging RPC left us with
     await waitFor(() => store.get(order.id).sequenceNumber === seq, 'keeper backfills the sequence number');
     await takerBuys(mBQ, 5_000_000n);
-    await waitFor(() => store.get(order.id).status === 'claimed', 'keeper pays out');
+    await waitFor(() => store.get(order.id).status === 'unclaimed', 'keeper notices the fill');
 });
 
 // ---------- money and capacity ----------
 
-await test('Not enough SOL for the setup: a clear message', async () => {
-    const prepared = await service.prepareSetup({ wallet: poor.publicKey.toBase58() });
-    const signed = prepared.transactions.map(b64 => {
-        const tx = Transaction.from(Buffer.from(b64, 'base64'));
-        tx.addSignature(poor.publicKey, rawSign(tx.serializeMessage(), poor));
-        return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString('base64');
-    });
-    await expectUserError(submit(prepared, signed), /Not enough SOL/);
+await test('Withdraw approved too slowly: clear message, the proceeds stay put; a fresh one works', async () => {
+    await expectExpired(await service.prepareWithdraw({ wallet, market: mBQ }), walletState);
+    await withdraw();
+    assert.equal(store.unclaimed().length, 0, 'every filled order was collected');
 });
 
-await test('An unsigned (rejected or abandoned) request never makes the next order ask for setup again', async () => {
-    const w2 = Keypair.generate();
-    await airdrop(w2.publicKey, 5);
-    await spl.mintTo(connection, taker, BASE, await spl.createAssociatedTokenAccountIdempotent(connection, taker, BASE, w2.publicKey, { commitment: 'confirmed' }), taker, 100n * 10n ** 6n);
-    const w = w2.publicKey.toBase58();
-    const signAs = (prepared) => prepared.transactions.map(b64 => {
-        const tx = Transaction.from(Buffer.from(b64, 'base64'));
-        tx.addSignature(w2.publicKey, rawSign(tx.serializeMessage(), w2));
-        return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).toString('base64');
-    });
-    const setup = await service.prepareSetup({ wallet: w });
-    await service.submit({ id: setup.id, signed: signAs(setup) });
-    const first = await service.prepareOrder({ wallet: w, market: mBQ, side: 'sell', price: '95', size: '1' });
-    await service.submit({ id: first.id, signed: signAs(first) }); // one payout account now backs this order
-    const rejected = await service.prepareOrder({ wallet: w, market: mBQ, side: 'sell', price: '96', size: '1' }); // holds the last one
-    const again = await service.prepareOrder({ wallet: w, market: mBQ, side: 'sell', price: '96', size: '1' });
-    assert.equal(again.step, 'sign', 'no second setup while the earlier request sits unsigned');
-    await expectUserError(service.submit({ id: rejected.id, signed: signAs(rejected) }), /expired or was already sent/);
-    service.abandon({ id: again.id });
-    assert.ok(!service.pending.has(again.id), 'abandon frees it at once');
-    const third = await service.prepareOrder({ wallet: w, market: mBQ, side: 'sell', price: '97', size: '1' });
-    assert.equal(third.step, 'sign');
-    const res = await service.submit({ id: third.id, signed: signAs(third) });
-    assert.equal(store.get(res.orderId).status, 'open');
+await test('Not enough SOL to place an order: a clear message', async () => {
+    const w = poor.publicKey.toBase58();
+    await spl.mintTo(connection, taker, BASE, await spl.createAssociatedTokenAccountIdempotent(connection, taker, BASE, poor.publicKey, { commitment: 'confirmed' }), taker, 10n * 10n ** 6n);
+    await expectUserError(service.prepareOrder({ wallet: w, market: mBQ, side: 'sell', price: '95', size: '1' }), /Not enough SOL/);
 });
 
 let lastOrder;
 await test('Close account approved too slowly: clear message, the order stays open, accounts kept', async () => {
-    lastOrder = await placeOrder({ market: mBQ, side: 'sell', price: '1.5', size: '1' });
+    lastOrder = await legacy(await placeOrder({ market: mBQ, side: 'sell', price: '1.5', size: '1' }));
     await expectExpired(await service.prepareCloseAccount({ wallet }), walletState);
     assert.equal(store.get(lastOrder.id).status, 'open');
 });
 
-await test('An order fills before Close account is approved: clear message, payout accounts kept; a fresh close works', async () => {
+await test('An older order fills before Close account is approved: clear message, payout accounts kept; a fresh close works', async () => {
     const prepared = await service.prepareCloseAccount({ wallet });
     const accounts = store.noncesFor(wallet).length;
     await takerBuys(mBQ, 2_000_000n);
@@ -388,7 +360,7 @@ await test('An order fills before Close account is approved: clear message, payo
 
 // ---------- the same, through the real UI ----------
 
-await test('UI: slow at the setup dialog → order placed; too slow in the wallet → clear message; reject → "Cancelled", and the retry needs no new setup', async () => {
+await test('UI: first order is one approval; too slow in the wallet → clear message; reject → "Cancelled", and the retry works', async () => {
     const dist = path.join(here, '../../frontend/dist-test');
     if (!fs.existsSync(path.join(dist, 'index.html'))) throw new Error('build the test frontend first: (cd frontend && npm run build:test)');
     const { default: puppeteer } = await import('puppeteer-core');
@@ -441,17 +413,14 @@ await test('UI: slow at the setup dialog → order placed; too slow in the walle
         await clickText('.wallet-adapter-modal button', 'Mock Wallet');
         await page.waitForFunction(() => !document.querySelector('.topbar .wallet-adapter-button')?.textContent.includes('Select'), { timeout: 15000 });
 
-        log('UI: reading the setup dialog for longer than a blockhash lives (the setup is built after Continue)');
+        log('UI: a first order');
         await clickText('.of-side', 'Sell');
         await setField('Price', '90');
         await setField('Amount', '1');
         await sleep(300);
         await clickText('.of-submit', 'Sell');
-        await page.waitForFunction(() => document.querySelector('.modal')?.textContent.includes('Account page'), { timeout: 30000 });
-        await sleep(10_000); // longer than a blockhash lives here
-        await clickText('.modal button', 'Continue');
         await toastSays('order placed', 90_000);
-        assert.equal(await page.evaluate(() => window.__signCount), 2, 'setup + order');
+        assert.equal(await page.evaluate(() => window.__signCount), 1, 'one approval, no setup');
 
         log('UI: approving in the wallet for longer than a blockhash lives');
         await clearToasts();
@@ -471,13 +440,13 @@ await test('UI: slow at the setup dialog → order placed; too slow in the walle
         await toastSays('Cancelled in wallet', 30_000);
         await page.evaluate(() => { window.__wallet.reject = false; });
 
-        log('UI: and right after, a normal order works with no second setup');
+        log('UI: and right after, a normal order works');
         await clearToasts();
         const approvals = await page.evaluate(() => window.__signCount);
         await setField('Amount', '1');
         await clickText('.of-submit', 'Sell');
         await toastSays('order placed', 60_000);
-        assert.equal(await page.evaluate(() => window.__signCount), approvals + 1, 'one approval: no setup asked again');
+        assert.equal(await page.evaluate(() => window.__signCount), approvals + 1, 'one approval');
     } catch (err) {
         // What the user was looking at, and what the server said.
         const toasts = await page?.evaluate(() => [...document.querySelectorAll('.toast')].map(t => t.textContent)).catch(() => []);

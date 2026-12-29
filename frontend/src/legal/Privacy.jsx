@@ -46,15 +46,15 @@ export default function Privacy() {
         <h3>When you connect a wallet</h3>
         <p>
           Your <strong>wallet address</strong> is sent to the server to show your balances, orders
-          and payout accounts and to prepare the transactions you sign. Wallet addresses and
+          and to prepare the transactions you sign. Wallet addresses and
           everything they do on Solana are public on the blockchain anyway.
         </p>
-        <h3>When you place, cancel or pay out an order</h3>
+        <h3>When you place, cancel or withdraw an order</h3>
         <ul>
           <li>Your wallet address, the market, side, price, size and status of the order</li>
-          <li>The transactions involved, including the payout transaction you signed, which the
-            Service must keep to pay your order out</li>
-          <li>The payout accounts created for your wallet</li>
+          <li>The transactions involved</li>
+          <li>For orders placed before 29 December 2026: the payout transaction you signed and the
+            payout accounts created for your wallet</li>
           <li>For your tax reports: the amounts each of these transactions moved between your wallet
             and SpotTerminal, and when your orders filled</li>
         </ul>
@@ -124,7 +124,7 @@ export default function Privacy() {
         <h2>6. How long it is kept</h2>
         <ul>
           <li><strong>Order records</strong> &mdash; for as long as the Service runs, because they
-            hold pending payouts, your order history and the record your tax reports are built from. They are included in the server&apos;s
+            hold your open orders, your order history and the record your tax reports are built from. They are included in the server&apos;s
             encrypted backups.</li>
           <li><strong>Access logs</strong> &mdash; {ACCESS_LOG_DAYS} days.</li>
           <li><strong>Notification push addresses</strong> &mdash; until you turn notifications off or
@@ -140,7 +140,7 @@ export default function Privacy() {
           within 30 days. I can delete the off-chain records about your wallet once it has no open
           orders; I cannot change the blockchain. Personal data is not sold or shared as those terms
           are defined under the CCPA/CPRA. If you are in the UK or EU, the legal bases are
-          performance of a contract (running your orders and payouts) and legitimate interests
+          performance of a contract (running your orders) and legitimate interests
           (security and basic analytics).
         </p>
 

@@ -10,12 +10,14 @@ import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
 
-const OPEN = new Set(['placing', 'open', 'claiming', 'expired', 'replacing']);
+// Orders that still hold something: resting, or filled and waiting for a withdraw ('unclaimed').
+const OPEN = new Set(['placing', 'open', 'unclaimed', 'claiming', 'expired', 'replacing']);
 const TABS = ['Open orders', 'Order history', 'Balances'];
 
 const STATUS = {
   placing: 'Placing',
   open: 'Open',
+  unclaimed: 'Filled · withdraw',
   claiming: 'Paying out',
   claimed: 'Filled · paid to wallet',
   cancelled: 'Cancelled',
@@ -36,8 +38,7 @@ const tradeLabel = (t) => {
 const placedThrough = (o) => (o.app ? `Placed through ${o.app}.` : '');
 const HISTORY_POLL_MS = 5000;
 
-// An open order filled all but a sliver: its pre-signed payout is for the full amount, so it waits
-// on a remainder nobody will take. Cancelling collects everything (one approval).
+// An open order filled all but a sliver nobody will take. Cancelling collects everything.
 const DUST_LEFT = 0.001;
 const isDustLeft = (o) => o.status === 'open' && o.remaining > 0 && o.remaining / o.size <= DUST_LEFT;
 // ...and once collected that way it's recorded as cancelled, but the trade happened: show it as filled.
@@ -109,6 +110,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
     else if (action.type === 'edit' && action.order.status === 'open') setEditing({ ...action.order, initialPrice: action.price });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [action]);
+  // A filled order's proceeds: withdraws everything waiting on its market.
+  const collect = (o) => run(o.id, { url: '/api/orders/withdraw', body: { market: o.market } }, 'Withdrawn to wallet');
   // Cancel all covers the orders this server placed (on-chain-only ones are cancelled one by one).
   const cancellable = open.filter(o => o.market === market?.address && o.source !== 'chain' && (o.status === 'open' || o.status === 'expired'));
   const cancelAll = () => run('cancel-all', { url: '/api/orders/cancel-all', body: { market: market.address } }, 'Orders cancelled, funds returned');
@@ -152,6 +155,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
             orders={tab === 'Open orders' ? shownOpen : history}
             market={market}
             onCancel={tab === 'Open orders' ? cancel : null}
+            onCollect={collect}
             onEdit={tab === 'Open orders' ? setEditing : null}
             busy={busy}
             empty={tab === 'Open orders' ? (elsewhere ? `No open orders on this market (${elsewhere} on other markets)` : 'No open orders') : chain && !chain.scan?.done ? 'Reading your history from the blockchain…' : 'No past orders yet'}
@@ -179,7 +183,7 @@ function expiresIn(o) {
   return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
 }
 
-function OrdersTable({ orders, market, onCancel, onEdit, busy, empty }) {
+function OrdersTable({ orders, market, onCancel, onCollect, onEdit, busy, empty }) {
   if (!orders.length) return <div className="ap-empty muted">{empty}</div>;
   return (
     <table className="ap-table">
@@ -206,19 +210,22 @@ function OrdersTable({ orders, market, onCancel, onEdit, busy, empty }) {
                   ? <span className="status claimed" title={[o.venue === 'jupiter' && o.dexes?.length ? `Routed through ${o.dexes.join(', ')}.` : '', placedThrough(o)].filter(Boolean).join(' ')}>{tradeLabel(o)}</span>
                   : o.source === 'chain'
                   ? <span className={`status ${o.status}`} title={[placedThrough(o), OPEN.has(o.status)
-                    ? 'This site has no record of it (placed through another app or SpotTerminal server). You can cancel it here; it has no automatic payout, so collect any fill from the Account page.'
+                    ? 'This site has no record of it (placed through another app or SpotTerminal server). You can cancel it here, and withdraw any fill from the Account page.'
                     : o.status === 'cancelled' && o.filled == null ? 'How much filled before the cancel isn\'t in your wallet\'s transactions (fills happen in the taker\'s).' : ''].filter(Boolean).join(' ')}>{STATUS[o.status] || o.status} · Manifest</span>
                   : isDustLeft(o)
-                  ? <span className="status claiming" title={`Filled except ${formatAmount(o.remaining)}, too little for anyone to take, so the automatic payout can't run. Collect moves everything to your wallet.`}>Filled · collect</span>
+                  ? <span className="status claiming" title={`Filled except ${formatAmount(o.remaining)}, too little for anyone to take. Collect moves everything to your wallet.`}>Filled · collect</span>
                   : o.status === 'claimed' && o.remainderOnBook
                     ? <span className="status claimed" title="Paid out. What was left (worth under $5) is still on the book; cancel it and withdraw from the Account page.">Filled · paid to wallet*</span>
-                    : <span className={`status ${o.status}`} title={o.error || o.note || ''}>{STATUS[o.status] || o.status}</span>}
+                    : <span className={`status ${o.status}`} title={o.error || o.note || (o.status === 'unclaimed' ? 'Filled completely. Withdraw moves it to your wallet; so does placing or cancelling an order on this market.' : o.collectedInto ? 'Collected when you placed your next order on this market.' : '')}>{STATUS[o.status] || o.status}</span>}
                 {link && <a className="tx-link" href={explorerTx(link)} target="_blank" rel="noreferrer">↗</a>}
               </td>
-              {onCancel && <td className="num muted">{o.status === 'expired' ? 'expired' : (expiresIn(o) || 'never')}</td>}
+              {onCancel && <td className="num muted">{o.status === 'expired' ? 'expired' : o.status === 'unclaimed' ? '—' : (expiresIn(o) || 'never')}</td>}
               <td className="r ap-actions">
                 {onEdit && o.status === 'open' && o.source !== 'chain' && !isDustLeft(o) && o.market === market?.address && (
                   <button type="button" className="btn small" disabled={!!busy} onClick={() => onEdit(o)}>Edit</button>
+                )}
+                {onCancel && o.status === 'unclaimed' && (
+                  <button type="button" className="btn small primary" disabled={!!busy} onClick={() => onCollect(o)}>{busy === o.id ? '…' : 'Withdraw'}</button>
                 )}
                 {onCancel && (o.status === 'open' || o.status === 'expired') && (
                   <button type="button" className={`btn small ${o.status === 'expired' || isDustLeft(o) ? 'primary' : ''}`} disabled={busy === o.id} onClick={() => onCancel(o)}>
@@ -250,8 +257,8 @@ function Balances({ account, market, onWithdraw, busy }) {
       <div className="ap-withdraw">
         <span className="muted">
           {hasLeftovers
-            ? 'Partial fills and leftovers wait in the market until the order completes or is cancelled. You can move them now.'
-            : 'Nothing waiting in this market. Filled orders pay out to your wallet automatically.'}
+            ? 'What your orders have bought or sold waits in the market until you withdraw it.'
+            : 'Nothing waiting in this market.'}
         </span>
         {hasLeftovers && <button type="button" className="btn small" disabled={busy} onClick={onWithdraw}>{busy ? '…' : 'Withdraw to wallet'}</button>}
       </div>

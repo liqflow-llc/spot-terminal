@@ -18,7 +18,7 @@ function HomeFallback() {
   return (
     <article className="ssr-article">
       <h1>{BRAND}: Solana order books</h1>
-      <p>Trade Solana tokens on on-chain order books with zero trading fees. Limit orders pay out to your wallet automatically; market orders get the best price across Solana.</p>
+      <p>Trade Solana tokens on on-chain order books with zero trading fees. Limit orders cost no fees; market orders get the best price across Solana.</p>
       {markets.length > 0 && (
         <nav className="market-about-nav" aria-label="Most active markets">
           <h2>Most active markets</h2>

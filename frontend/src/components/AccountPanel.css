@@ -8,7 +8,7 @@
 .ap-pair { color: inherit; }
 .ap-pair:hover { color: var(--accent); text-decoration: underline; }
 .status { font-weight: 500; }
-.status.claimed { color: var(--bid); }
+.status.claimed, .status.unclaimed { color: var(--bid); }
 .status.claiming, .status.placing { color: var(--accent); }
 .status.failed, .status.claim_failed { color: var(--ask); }
 .status.cancelled, .status.closed { color: var(--muted); }

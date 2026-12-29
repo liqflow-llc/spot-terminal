@@ -1,20 +1,20 @@
 // Builds, verifies and submits Manifest order transactions.
 //
-// Wallet abstraction: the user never deposits or withdraws by hand.
-//  - Placing an order is ONE wallet prompt that signs two transactions:
-//      1. place: create token accounts, wrap SOL if needed, claim a seat, deposit exactly what
-//         the order locks, place it, unwrap leftover SOL.
-//      2. claim: a durable-nonce transaction that withdraws the order's full-fill proceeds to the
-//         user's own wallet (unwrapping SOL). We keep it and the keeper submits it the moment the
-//         order has fully filled. It can only ever pay the user.
-//  - Cancelling withdraws everything back to the wallet in the same transaction and advances the
-//    nonce, which invalidates the unused claim.
-//  - A wallet's first order needs a one-time setup transaction that creates its nonce accounts
-//    (refundable rent), because a claim must reference a nonce that already exists on-chain.
+// Every transaction is an ordinary one: signed now, sent now, and void about a minute later.
+//  - Placing an order: create token accounts, wrap SOL if needed, claim a seat, deposit exactly
+//    what the order locks, place it, unwrap leftover SOL.
+//  - Manifest credits fills to the trader's balance inside the market, and only the owner's
+//    signature can move them. A filled order shows as "withdraw" until its owner collects it.
+//    Withdrawing, cancelling and placing another order on that market all collect what's waiting.
+//  - Orders used to come with a pre-signed durable-nonce payout, which wallets rightly warn about.
+//    That's gone: nothing here signs or uses a nonce any more, except refunding the rent of the
+//    nonce accounts wallets created back then. Orders placed with such a payout keep it until
+//    they fill (keeper.js) or are cancelled or edited, which discards it: it can't be sent without
+//    the keeper's own signature.
 import crypto from 'crypto';
 import bs58 from 'bs58';
 import {
-    AddressLookupTableAccount, ComputeBudgetProgram, Keypair, NONCE_ACCOUNT_LENGTH, NonceAccount, PublicKey,
+    AddressLookupTableAccount, ComputeBudgetProgram, NONCE_ACCOUNT_LENGTH, NonceAccount, PublicKey,
     SystemProgram, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction,
 } from '@solana/web3.js';
 import { Market } from '@bonasa-tech/manifest-sdk';
@@ -26,16 +26,14 @@ import {
     orderEconomics, quoteForBase, unwrapSolIx, withdrawIx, wrapSolIxs,
 } from '../venues/manifest/instructions.js';
 import { errorDetail, log, short } from '../log.js';
-import { claimReservations } from './orderStore.js';
+import { claimReservations, waitingProceeds } from './orderStore.js';
 import { placedSequenceNumber, takerFill } from './sequence.js';
 import { SOL_MINT, recordFill } from './ledger.js';
 
 const PLACE_CU = 400_000;
-const CLAIM_CU = 120_000;
 const CANCEL_CU = 300_000;
 const PRIORITY_MICROLAMPORTS = 50_000;
 const PREPARE_TTL_MS = 3 * 60 * 1000;
-const NONCES_PER_SETUP = 2;
 const CREATE_MARKET_CU = 100_000;
 const MAX_SLIPPAGE_BPS = 1000;
 const CANCEL_ALL_MAX = 6;
@@ -43,13 +41,6 @@ const SLOT_SECONDS = 0.4; // Solana's target slot time; real slots run a little 
 const MAX_EXPIRY_SECONDS = 30 * 24 * 3600;
 const QUOTE_CACHE_MS = 3000;
 const SWAP_MAX_PRIORITY_LAMPORTS = 1_000_000; // cap on Jupiter's priority fee (0.001 SOL)
-// A fill can leave a remainder too small for anyone to bother taking. Each order also signs a
-// second payout for everything but such a remainder, which the keeper sends once only that much
-// is left (the remainder keeps resting; its owner can cancel it from the Account page). "Too
-// small": worth under $5, but at most 10% of the order (1% when the token has no USD price).
-const DUST_USD = 5;
-const DUST_MAX_DIVISOR = 10n;      // 10%
-const DUST_FALLBACK_DIVISOR = 100n; // 1%
 /** Buying this far above (or selling this far below) the market price needs explicit consent. */
 export const PRICE_WARN_DEVIATION = 0.05;
 
@@ -59,6 +50,8 @@ export function adverseDeviation(side, price, reference) {
     return side === 'buy' ? price / reference - 1 : 1 - price / reference;
 }
 
+const NOT_ENOUGH_SOL = 'Not enough SOL in your wallet to pay for this transaction (network fee and account rent). Nothing was sent.';
+
 /** What a failed send means for the user; null if it isn't one we can explain. */
 function explainSendError(err) {
     const msg = err?.message || '';
@@ -66,7 +59,7 @@ function explainSendError(err) {
         return 'This took too long to approve and expired, so nothing was sent. Please try again.';
     }
     if (/insufficient (funds|lamports)|no record of a prior credit/i.test(msg)) {
-        return 'Not enough SOL in your wallet to pay for this transaction (network fee and any deposit). Nothing was sent.';
+        return NOT_ENOUGH_SOL;
     }
     // The pre-send simulation failed: the chain changed between prepare and approval.
     if (/simulation failed/i.test(msg)) {
@@ -109,7 +102,7 @@ function parseWallet(wallet) {
 function describePending(p) {
     if (p.kind === 'order') {
         const o = p.order;
-        return { market: short(o.market), side: o.side, price: o.price, base: o.baseAtoms, nonce: short(o.nonce), replaces: p.replaces, expires: o.expiresAt ? new Date(o.expiresAt).toISOString() : undefined };
+        return { market: short(o.market), side: o.side, price: o.price, base: o.baseAtoms, replaces: p.replaces, expires: o.expiresAt ? new Date(o.expiresAt).toISOString() : undefined };
     }
     if (p.kind === 'swap') return { in: p.result?.inAmount, out: p.result?.outAmount, price: p.result?.price };
     if (p.kind === 'smart') return { now_in: p.swap?.result?.inAmount, now_out: p.swap?.result?.outAmount, now_price: p.swap?.result?.price, rest: p.order?.baseAtoms, limit: p.order?.price, market: short(p.market) };
@@ -118,7 +111,6 @@ function describePending(p) {
     if (p.kind === 'createMarket') return { market: short(p.market) };
     if (p.kind === 'closePayout') return { accounts: p.nonceAddresses?.length, sol: p.refundLamports / 1e9 };
     if (p.kind === 'closeAccount') return { cancels: p.cancels?.flat().length, accounts: p.nonceAddresses?.length, sol: p.refundLamports / 1e9 };
-    if (p.kind === 'setup') return { accounts: p.nonceAddresses?.length };
     return {};
 }
 
@@ -256,23 +248,6 @@ export class OrderService {
         return { ok: true };
     }
 
-    /**
-     * A wallet asking for a new order while an earlier one is still unsigned: the earlier request's
-     * payout account goes to the new one (people place one order at a time; the old request can no
-     * longer be sent). Returns whether anything was freed.
-     */
-    supersedeUnsigned(wallet) {
-        let freed = false;
-        for (const [id, p] of this.pending) {
-            if (p.wallet === wallet && (p.kind === 'order' || p.kind === 'smart')) {
-                this.pending.delete(id);
-                freed = true;
-            }
-        }
-        if (freed) log.info('orders', 'superseded_unsigned', { wallet: short(wallet) });
-        return freed;
-    }
-
     // ---------- ledger (tax exports) ----------
 
     /** How much of an order has filled so far, from the book (null if we can't tell). */
@@ -291,28 +266,51 @@ export class OrderService {
         this.ledger?.add({ key: `${kind}:${sig}`, wallet, kind, sig, market, orderId, moves });
     }
 
+    /**
+     * The fills that taking everything out of a market collects, per order: [{ id, atoms }] (base
+     * atoms filled so far). Worked out when the transaction is built, since its amounts are fixed then.
+     */
+    collectable(wallet, market, exclude = new Set()) {
+        const out = [];
+        for (const o of this.store.forWallet(wallet)) {
+            if (o.market !== market || o.claimTx || exclude.has(o.id)) continue;
+            let atoms = null;
+            if (o.status === 'unclaimed') atoms = BigInt(o.baseAtoms);
+            else if ((o.status === 'open' || o.status === 'expired') && o.sequenceNumber) {
+                const resting = this.markets.allOrders(market).find(r => r.sequenceNumber.toString() === o.sequenceNumber);
+                if (resting) atoms = BigInt(o.baseAtoms) - BigInt(resting.numBaseAtoms.toString());
+            }
+            if (atoms != null && atoms > BigInt(o.collectedAtoms || '0')) out.push({ id: o.id, atoms: atoms.toString() });
+        }
+        return out;
+    }
+
+    /** A transaction that took those fills out of the market has landed. */
+    markCollected(collects, signature, extra = {}) {
+        for (const { id, atoms } of collects || []) {
+            const o = this.store.get(id);
+            if (!o || BigInt(atoms) <= BigInt(o.collectedAtoms || '0')) continue;
+            const done = (o.status === 'unclaimed' || o.status === 'claimed') && BigInt(atoms) >= BigInt(o.baseAtoms);
+            this.store.update(id, { collectedAtoms: atoms, ...(done ? { status: 'claimed', claimSignature: signature, claimedAt: Date.now(), ...extra } : {}) });
+        }
+    }
+
+    /** Cancelled: whatever payout it was placed with is discarded with it. */
+    markCancelled(orderId, fields) {
+        this.store.update(orderId, { status: 'cancelled', ...fields, claimTx: undefined, nearClaimTx: undefined });
+    }
+
     // ---------- context ----------
 
     async loadContext(walletPk, marketAddress) {
         const market = await this.markets.refresh(marketAddress);
         const baseMint = market.baseMint(), quoteMint = market.quoteMint();
-        const nonceAddrs = this.store.noncesFor(walletPk.toBase58()).map(a => new PublicKey(a));
         const infos = await connection.getMultipleAccountsInfo(
-            [baseMint, quoteMint, getGlobalAddress(baseMint), getGlobalAddress(quoteMint), walletPk, ...nonceAddrs],
+            [baseMint, quoteMint, getGlobalAddress(baseMint), getGlobalAddress(quoteMint), walletPk],
             'confirmed',
         );
         const [baseInfo, quoteInfo, baseGlobal, quoteGlobal, walletInfo] = infos;
         if (!baseInfo || !quoteInfo) throw new Error('Market mints not found');
-
-        const inUse = this.noncesSpokenFor(walletPk.toBase58());
-        const nonces = [];
-        nonceAddrs.forEach((addr, i) => {
-            const info = infos[5 + i];
-            if (!info || !info.owner.equals(SystemProgram.programId) || info.data.length !== NONCE_ACCOUNT_LENGTH) return;
-            const n = NonceAccount.fromAccountData(info.data);
-            if (!n.authorizedPubkey.equals(walletPk)) return;
-            nonces.push({ address: addr.toBase58(), value: n.nonce, free: !inUse.has(addr.toBase58()) });
-        });
 
         return {
             market,
@@ -325,18 +323,14 @@ export class OrderService {
             quoteTokenProgram: quoteInfo.owner,
             globals: { base: !!baseGlobal, quote: !!quoteGlobal },
             lamports: walletInfo?.lamports ?? 0,
-            nonces,
-            freeNonces: nonces.filter(n => n.free),
         };
     }
 
-    /** Nonces backing live orders, orders being placed, or a refund the user is signing. */
+    /** Nonce accounts behind older orders' payouts, or in a refund the user is signing. */
     noncesSpokenFor(wallet) {
         const used = this.store.noncesInUse(wallet);
-        for (const o of this.store.forWallet(wallet)) if (o.status === 'placing') used.add(o.nonce);
         for (const p of this.pending.values()) {
             if (p.wallet !== wallet) continue;
-            if (p.kind === 'order') used.add(p.order.nonce);
             if (p.kind === 'closePayout' || p.kind === 'closeAccount') p.nonceAddresses.forEach(a => used.add(a));
         }
         return used;
@@ -353,47 +347,6 @@ export class OrderService {
         }
     }
 
-    // ---------- nonce setup ----------
-
-    /** The payout-account setup on its own, built when the user agrees to it (a fresh blockhash). */
-    async prepareSetup({ wallet }) {
-        return this.prepareNonceSetup(parseWallet(wallet));
-    }
-
-    async prepareNonceSetup(walletPk) {
-        const rent = await connection.getMinimumBalanceForRentExemption(NONCE_ACCOUNT_LENGTH);
-        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-        const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
-        tx.add(...priorityIxs(20_000));
-        const keypairs = [];
-        for (let i = 0; i < NONCES_PER_SETUP; i++) {
-            const kp = Keypair.generate();
-            keypairs.push(kp);
-            tx.add(...SystemProgram.createNonceAccount({
-                fromPubkey: walletPk, noncePubkey: kp.publicKey, authorizedPubkey: walletPk, lamports: rent,
-            }).instructions);
-        }
-        // The nonce keypairs only sign their own creation; control rests with the wallet (authority).
-        tx.partialSign(...keypairs);
-        const id = crypto.randomUUID();
-        this.pending.set(id, {
-            kind: 'setup', wallet: walletPk.toBase58(), createdAt: Date.now(),
-            messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight,
-            nonceAddresses: keypairs.map(k => k.publicKey.toBase58()),
-            moves: [{ mint: SOL_MINT, atoms: rent * NONCES_PER_SETUP, dir: 'in' }], // refundable rent
-        });
-        return {
-            step: 'setup',
-            id,
-            transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')],
-            summary: {
-                title: 'Enable instant payouts',
-                detail: `One-time setup: creates ${NONCES_PER_SETUP} payout accounts so filled orders return to your wallet automatically. Refundable deposit ${((rent * NONCES_PER_SETUP) / 1e9).toFixed(5)} SOL.`,
-                depositSol: (rent * NONCES_PER_SETUP) / 1e9,
-            },
-        };
-    }
-
     // ---------- place ----------
 
     async prepareOrder({ wallet, market, side, price, size, postOnly = false, acknowledgePriceRisk = false, expiresInSeconds = null }) {
@@ -404,9 +357,7 @@ export class OrderService {
 
         await this.checkPriceRisk(market, side, tokenPrice, acknowledgePriceRisk);
 
-        let ctx = await this.loadContext(walletPk, market);
-        if (!ctx.freeNonces.length && this.supersedeUnsigned(walletPk.toBase58())) ctx = await this.loadContext(walletPk, market);
-        if (!ctx.freeNonces.length) return this.prepareNonceSetup(walletPk);
+        const ctx = await this.loadContext(walletPk, market);
 
         const isBid = side === 'buy';
         const baseAtoms = toAtoms(size, ctx.baseDecimals);
@@ -423,9 +374,20 @@ export class OrderService {
         const proceedsMint = econ.proceedsMint === 'base' ? ctx.baseMint : ctx.quoteMint;
         const proceedsProgram = econ.proceedsMint === 'base' ? ctx.baseTokenProgram : ctx.quoteTokenProgram;
 
+        // What already sits in the market (earlier fills, leftovers) goes towards this order first,
+        // and the rest of it back to the wallet, so placing an order also collects what's waiting.
         const hasSeat = ctx.market.hasSeat(walletPk);
-        const freeLocked = hasSeat ? BigInt(ctx.market.getWithdrawableBalanceAtoms(walletPk, econ.lockMint === 'base').toString()) : 0n;
+        const lockIsBase = econ.lockMint === 'base';
+        const reserved = claimReservations(this.store, walletPk.toBase58(), market, ctx.market, null);
+        const seatFree = (isBase) => {
+            if (!hasSeat) return 0n;
+            const free = BigInt(ctx.market.getWithdrawableBalanceAtoms(walletPk, isBase).toString()) - (isBase ? reserved.base : reserved.quote);
+            return free > 0n ? free : 0n;
+        };
+        const freeLocked = seatFree(lockIsBase), waiting = seatFree(!lockIsBase);
         const depositAtoms = econ.lockAtoms > freeLocked ? econ.lockAtoms - freeLocked : 0n;
+        const surplus = freeLocked > econ.lockAtoms ? freeLocked - econ.lockAtoms : 0n;
+        const collects = this.collectable(walletPk.toBase58(), market);
 
         // Friendly balance check before asking for a signature.
         const walletBalance = await this.tokenBalanceAtoms(walletPk, lockMint, lockProgram, ctx.lamports);
@@ -462,29 +424,11 @@ export class OrderService {
             globals: ctx.globals,
             place: [{ baseAtoms, mantissa: encoded.mantissa, exponent: encoded.exponent, isBid, orderType: postOnly ? OrderType.PostOnly : OrderType.Limit, lastValidSlot }],
         }));
+        if (surplus > 0n) place.add(withdrawIx({ trader: walletPk, market, mint: lockMint, tokenProgram: lockProgram, amountAtoms: surplus }));
+        if (waiting > 0n) place.add(withdrawIx({ trader: walletPk, market, mint: proceedsMint, tokenProgram: proceedsProgram, amountAtoms: waiting }));
         if (isNativeMint(ctx.baseMint) || isNativeMint(ctx.quoteMint)) place.add(unwrapSolIx({ owner: walletPk }));
 
-        // Keep one spare nonce ready so the next order is a single prompt too.
-        let replenish = null, replenishRent = 0;
-        if (ctx.freeNonces.length === 1) {
-            replenish = Keypair.generate();
-            const rent = await connection.getMinimumBalanceForRentExemption(NONCE_ACCOUNT_LENGTH);
-            replenishRent = rent;
-            place.add(...SystemProgram.createNonceAccount({
-                fromPubkey: walletPk, noncePubkey: replenish.publicKey, authorizedPubkey: walletPk, lamports: rent,
-            }).instructions);
-            place.partialSign(replenish);
-        }
-
-        await this.simulateOrThrow(place, replenish ? [replenish] : []);
-
-        // ----- claim transactions (durable nonce, keeper pays the fee) -----
-        const nonce = ctx.freeNonces[0];
-        const { claim, nearClaim, fields: nearFields } = await this.buildClaims({
-            walletPk, nonce, market, proceedsMint, proceedsProgram, isBid, baseAtoms, encoded,
-            tokenPrice: encoded.effectiveTokenPrice, quoteMint: ctx.quoteMint, baseDecimals: ctx.baseDecimals,
-        });
-        const claims = nearClaim ? [claim, nearClaim] : [claim];
+        await this.simulateOrThrow(place);
 
         const id = crypto.randomUUID();
         const order = {
@@ -507,26 +451,26 @@ export class OrderService {
             lockAtoms: econ.lockAtoms.toString(),
             proceedsMint,
             proceedsIsBase: econ.proceedsMint === 'base',
-            claimAtoms: econ.claimAtoms.toString(),
-            ...nearFields,
-            nonce: nonce.address,
             lastValidSlot: lastValidSlot || null,
             expiresAt,
         };
         this.pending.set(id, {
             kind: 'order', wallet: order.wallet, createdAt: Date.now(), order,
-            messages: [place, ...claims].map(t => t.serializeMessage()),
-            blockhash, lastValidBlockHeight,
-            replenishNonce: replenish?.publicKey.toBase58() || null,
-            moves: [{ mint: lockMint, atoms: depositAtoms, dir: 'in' }, { mint: SOL_MINT, atoms: replenishRent, dir: 'in' }],
+            messages: [place.serializeMessage()],
+            blockhash, lastValidBlockHeight, collects,
+            moves: [
+                { mint: lockMint, atoms: depositAtoms, dir: 'in' },
+                { mint: lockMint, atoms: surplus, dir: 'out' },
+                { mint: proceedsMint, atoms: waiting, dir: 'out' },
+            ],
         });
         return {
             step: 'sign',
             id,
-            transactions: [place, ...claims].map(t => t.serialize({ requireAllSignatures: false }).toString('base64')),
+            transactions: [place.serialize({ requireAllSignatures: false }).toString('base64')],
             summary: {
                 title: `${isBid ? 'Buy' : 'Sell'} order`,
-                detail: 'Signs the order and its automatic payout in one approval.',
+                detail: 'Places the order. Once it fills, withdraw what it bought or sold from the Open orders tab.',
                 price: encoded.effectiveTokenPrice,
                 size: Number(baseAtoms) / 10 ** ctx.baseDecimals,
                 depositAtoms: depositAtoms.toString(),
@@ -549,62 +493,14 @@ export class OrderService {
         }
     }
 
-    /** Base atoms of a remainder too small to wait for (see DUST_USD). */
-    async dustBaseAtoms({ baseAtoms, tokenPrice, quoteMint, baseDecimals }) {
-        const prices = this.usdPrices ? await this.usdPrices([quoteMint]).catch(() => ({})) : {};
-        const baseUsd = tokenPrice * (Number(prices[quoteMint]) || 0);
-        const cap = baseAtoms / DUST_MAX_DIVISOR;
-        if (!(baseUsd > 0)) return baseAtoms / DUST_FALLBACK_DIVISOR;
-        const worth = BigInt(Math.floor((DUST_USD / baseUsd) * 10 ** baseDecimals));
-        return worth < cap ? worth : cap;
-    }
-
-    /**
-     * The order's payouts: the full one, and (when the order is big enough to leave a remainder)
-     * the near-full one for all but `dustBaseAtoms`. Both use the same nonce, so only one can land.
-     */
-    async buildClaims({ walletPk, nonce, market, proceedsMint, proceedsProgram, isBid, baseAtoms, encoded, tokenPrice, quoteMint, baseDecimals }) {
-        const full = orderEconomics({ isBid, baseAtoms, mantissa: encoded.mantissa, exponent: encoded.exponent }).claimAtoms;
-        const claim = this.buildClaim({ walletPk, nonce, market, proceedsMint, proceedsProgram, claimAtoms: full });
-        const dust = await this.dustBaseAtoms({ baseAtoms, tokenPrice, quoteMint, baseDecimals });
-        const near = dust > 0n && dust < baseAtoms
-            ? orderEconomics({ isBid, baseAtoms: baseAtoms - dust, mantissa: encoded.mantissa, exponent: encoded.exponent }).claimAtoms
-            : 0n;
-        if (!(near > 0n && near < full)) return { claim, nearClaim: null, fields: {} };
-        return {
-            claim,
-            nearClaim: this.buildClaim({ walletPk, nonce, market, proceedsMint, proceedsProgram, claimAtoms: near }),
-            fields: { dustBaseAtoms: dust.toString(), nearClaimAtoms: near.toString() },
-        };
-    }
-
-    buildClaim({ walletPk, nonce, market, proceedsMint, proceedsProgram, claimAtoms }) {
-        const noncePk = new PublicKey(nonce.address);
-        const claim = new Transaction({
-            feePayer: this.keeperPubkey,
-            nonceInfo: {
-                nonce: nonce.value,
-                nonceInstruction: SystemProgram.nonceAdvance({ noncePubkey: noncePk, authorizedPubkey: walletPk }),
-            },
-        });
-        claim.add(...priorityIxs(CLAIM_CU));
-        const native = isNativeMint(proceedsMint);
-        // The user pays this (refunded by the close below) so the keeper can't be drained of rent.
-        if (native) claim.add(ataIx({ payer: walletPk, owner: walletPk, mint: NATIVE_MINT, tokenProgram: proceedsProgram }));
-        claim.add(withdrawIx({ trader: walletPk, market, mint: proceedsMint, tokenProgram: proceedsProgram, amountAtoms: claimAtoms }));
-        if (native) claim.add(unwrapSolIx({ owner: walletPk }));
-        // compileMessage() inserts the nonce-advance instruction first; do it now so the message is final.
-        claim.recentBlockhash = nonce.value;
-        return claim;
-    }
-
-    async simulateOrThrow(tx, extraSigners = []) {
+    async simulateOrThrow(tx) {
         const v = tx instanceof VersionedTransaction ? tx : new VersionedTransaction(tx.compileMessage());
         const sim = await connection.simulateTransaction(v, { sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed' });
         if (sim.value.err) {
             const logs = sim.value.logs || [];
             const hint = logs.filter(l => /Error|error|insufficient|failed/.test(l)).slice(-3).join(' | ');
             log.warn('orders', 'simulation_failed', { err: sim.value.err, hint });
+            if (/insufficient lamports/i.test(hint) || /InsufficientFundsFor(Rent|Fee)/.test(JSON.stringify(sim.value.err))) throw new UserError(NOT_ENOUGH_SOL);
             throw new UserError(`The order would fail on-chain: ${hint || JSON.stringify(sim.value.err)}`);
         }
         return sim.value;
@@ -619,7 +515,7 @@ export class OrderService {
         }
         const walletPk = new PublicKey(pending.wallet);
         if (pending.versioned) return signedB64.map((b64, i) => verifyVersioned(b64, pending.messages[i], walletPk));
-        // A Jupiter swap (versioned) signed together with our order and payout (legacy).
+        // A Jupiter swap (versioned) signed together with our order (legacy).
         if (pending.versionFlags) {
             return signedB64.map((b64, i) => (pending.versionFlags[i]
                 ? verifyVersioned(b64, pending.messages[i], walletPk)
@@ -693,13 +589,6 @@ export class OrderService {
         const txs = this.verifySigned(pending, signed);
         this.pending.delete(id);
 
-        if (pending.kind === 'setup') {
-            const signature = await this.send(txs[0], pending);
-            pending.nonceAddresses.forEach(a => this.store.addNonce(a, pending.wallet));
-            this.recordLanded({ kind: 'setup', wallet: pending.wallet, sig: signature, moves: pending.moves });
-            return { ok: true, signature };
-        }
-
         if (pending.kind === 'swap') {
             const signature = await this.send(txs[0], pending);
             return { ok: true, signature, ...pending.result };
@@ -725,9 +614,11 @@ export class OrderService {
             let signature = null, cancelled = 0;
             // Cancels first, in order; a failure stops here, before any payout account is closed.
             for (let i = 0; i < pending.cancels.length; i++) {
+                this.refuseIfPayingOut(pending.cancels[i]);
                 signature = await this.send(txs[i], pending);
                 this.recordLanded({ kind: 'cancelAll', wallet: pending.wallet, sig: signature, ...pending.cancelLedger[i] });
-                for (const orderId of pending.cancels[i]) this.store.update(orderId, { status: 'cancelled', cancelSignature: signature });
+                for (const orderId of pending.cancels[i]) this.markCancelled(orderId, { cancelSignature: signature });
+                this.markCollected(pending.cancelCollects[i], signature);
                 cancelled += pending.cancelCounts?.[i] ?? pending.cancels[i].length;
             }
             if (closeTx) {
@@ -743,17 +634,21 @@ export class OrderService {
         }
 
         if (pending.kind === 'cancelAll') {
+            this.refuseIfPayingOut(pending.orderIds);
             const signature = await this.send(txs[0], pending);
             this.recordLanded({ kind: 'cancelAll', wallet: pending.wallet, sig: signature, moves: pending.moves, fills: pending.fills, market: pending.market });
-            for (const orderId of pending.orderIds) this.store.update(orderId, { status: 'cancelled', cancelSignature: signature });
+            for (const orderId of pending.orderIds) this.markCancelled(orderId, { cancelSignature: signature });
+            this.markCollected(pending.collects, signature);
             return { ok: true, signature, cancelled: pending.orderIds.length };
         }
 
         if (pending.kind === 'cancel' || pending.kind === 'withdraw') {
+            if (pending.orderId) this.refuseIfPayingOut([pending.orderId]);
             const signature = await this.send(txs[0], pending);
             this.recordLanded({ kind: pending.kind, wallet: pending.wallet, sig: signature, moves: pending.moves, fills: pending.fills, market: pending.market, orderId: pending.orderId });
             if (pending.remainder) this.store.update(pending.orderId, { remainderOnBook: false, remainderCancelSignature: signature });
-            else if (pending.orderId) this.store.update(pending.orderId, { status: 'cancelled', cancelSignature: signature });
+            else if (pending.orderId) this.markCancelled(pending.orderId, { cancelSignature: signature });
+            this.markCollected(pending.collects, signature);
             return { ok: true, signature };
         }
 
@@ -781,26 +676,24 @@ export class OrderService {
         return this.submitOrderTxs(pending, txs);
     }
 
-    /** Send an order's place transaction (its pre-signed payout was recorded first). */
-    async submitOrderTxs(pending, txs) {
-        // Record the claim before sending so a crash can never lose it.
-        if (!this.store.noncesFor(pending.wallet).includes(pending.order.nonce)) {
-            throw new UserError('Your payout accounts were refunded, please place the order again.');
+    /** An older order being paid out this very moment: a cancel would only race with its payout. */
+    refuseIfPayingOut(orderIds) {
+        if (orderIds.some(id => this.store.get(id)?.status === 'claiming')) {
+            throw new UserError('This order just filled and is being paid out to your wallet, so there is nothing to cancel.');
         }
-        const [place, claim, nearClaim] = txs;
+    }
+
+    /** Send an order's place transaction. */
+    async submitOrderTxs(pending, txs) {
+        const [place] = txs;
         // An edit replaces an order: keep the keeper off the old one while the swap lands.
         const replaced = pending.replaces ? this.store.get(pending.replaces) : null;
         if (replaced) {
             if (replaced.status !== 'open') throw new UserError(`The original order is ${replaced.status} now; nothing was changed.`);
             this.store.update(replaced.id, { status: 'replacing' });
         }
-        const order = this.store.put({
-            ...pending.order,
-            status: 'placing',
-            claimTx: claim.serialize({ requireAllSignatures: false }).toString('base64'),
-            ...(nearClaim ? { nearClaimTx: nearClaim.serialize({ requireAllSignatures: false }).toString('base64') } : {}),
-            createdAt: Date.now(),
-        });
+        // Recorded before sending, so a crash can't lose track of it.
+        const order = this.store.put({ ...pending.order, status: 'placing', createdAt: Date.now() });
         let signature;
         try {
             signature = await this.send(place, pending);
@@ -809,12 +702,12 @@ export class OrderService {
             if (replaced) this.store.update(replaced.id, { status: 'open' });
             throw err;
         }
-        if (replaced) this.store.update(replaced.id, { status: 'cancelled', replacedBy: order.id, cancelSignature: signature });
-        if (pending.replenishNonce) this.store.addNonce(pending.replenishNonce, pending.wallet);
+        if (replaced) this.markCancelled(replaced.id, { replacedBy: order.id, cancelSignature: signature });
+        this.markCollected(pending.collects, signature, { collectedInto: order.id });
         this.recordLanded({ kind: replaced ? 'edit' : 'place', wallet: pending.wallet, sig: signature, moves: pending.moves, fills: pending.fills, market: order.market, orderId: order.id });
 
         // The place transaction holds exactly one batch update placing one order. If the RPC can't
-        // produce it yet, the keeper fills the sequence number in later (until then it won't pay out).
+        // produce it yet, the keeper fills the sequence number in later (until then it can't tell whether it filled).
         const placed = await placedSequenceNumber(signature);
         const sequenceNumber = placed?.sequenceNumber ?? null;
         if (!sequenceNumber) log.warn('orders', 'no_sequence_number_yet', { order: order.id, sig: signature, note: 'keeper will look it up' });
@@ -836,7 +729,7 @@ export class OrderService {
     /**
      * A limit order whose price Jupiter can beat right now: take what Jupiter can fill at an
      * average at or better than the limit (guaranteed by the swap's minimum output), then rest the
-     * remainder on Manifest at the limit. One approval signs the swap, the order and its payout.
+     * remainder on Manifest at the limit. One approval signs the swap and the order.
      * Falls back to a plain limit order when Jupiter can't help.
      */
     async prepareSmartLimit(params) {
@@ -845,12 +738,6 @@ export class OrderService {
         const limit = Number(price);
         if (!(limit > 0)) throw new UserError('Enter a price above zero');
         if (!this.jupiter) return this.prepareOrder(params);
-        // A wallet without free payout accounts needs the setup first: say so before any Jupiter calls.
-        const hasFree = () => {
-            const spoken = this.noncesSpokenFor(walletPk.toBase58());
-            return this.store.noncesFor(walletPk.toBase58()).some(a => !spoken.has(a));
-        };
-        if (!hasFree() && !(this.supersedeUnsigned(walletPk.toBase58()) && hasFree())) return this.prepareNonceSetup(walletPk);
         const s = this.markets.summary(market);
         if (!s) throw new UserError('Unknown market');
         await this.checkPriceRisk(market, side, limit, acknowledgePriceRisk);
@@ -893,7 +780,6 @@ export class OrderService {
             orderPrepared = await this.prepareOrder({
                 wallet, market, side, price, size: atomsToDecimal(restAtoms, s.baseDecimals), acknowledgePriceRisk: true, expiresInSeconds,
             });
-            if (orderPrepared.step === 'setup') return orderPrepared; // payout accounts first, then re-prepare
             orderPending = this.pending.get(orderPrepared.id);
             this.pending.delete(orderPrepared.id);
         }
@@ -906,7 +792,7 @@ export class OrderService {
             swap: { blockhash: swapPart.blockhash, lastValidBlockHeight: swapPart.lastValidBlockHeight, result: swapResult },
             order: orderPending?.order || null,
             blockhash: orderPending?.blockhash, lastValidBlockHeight: orderPending?.lastValidBlockHeight,
-            replenishNonce: orderPending?.replenishNonce || null,
+            collects: orderPending?.collects || [],
             moves: orderPending?.moves || [],
         });
         return {
@@ -1171,7 +1057,7 @@ export class OrderService {
         };
     }
 
-    // ---------- payout accounts (durable nonces) ----------
+    // ---------- payout accounts (nonce accounts from before; only refunded now) ----------
 
     /** A wallet's payout accounts and how much of their deposit can be refunded right now. */
     async payoutAccounts(wallet) {
@@ -1249,8 +1135,7 @@ export class OrderService {
         if (String(orderId).startsWith('chain:')) return this.prepareCancelChainOrder(walletPk, String(orderId));
         const order = this.store.get(orderId);
         if (!order || order.wallet !== walletPk.toBase58()) throw new UserError('Order not found');
-        // A remainder left resting after its near-full payout: its nonce was used by that payout
-        // and may back another order now, so this cancel must not advance it.
+        // A remainder an older order left resting after its near-full payout.
         const remainder = order.status === 'claimed' && order.remainderOnBook;
         if (order.status !== 'open' && order.status !== 'expired' && !remainder) throw new UserError(`Order is ${order.status}`);
         const ctx = await this.loadContext(walletPk, order.market);
@@ -1261,8 +1146,6 @@ export class OrderService {
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
         const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
         tx.add(...priorityIxs(CANCEL_CU));
-        // Advancing the nonce voids the order's unused pre-signed claim and frees the nonce.
-        if (!remainder) tx.add(SystemProgram.nonceAdvance({ noncePubkey: new PublicKey(order.nonce), authorizedPubkey: walletPk }));
         if (onBook) {
             tx.add(batchUpdateIx({
                 trader: walletPk, market: order.market, baseMint: ctx.baseMint, quoteMint: ctx.quoteMint,
@@ -1270,20 +1153,20 @@ export class OrderService {
                 globals: ctx.globals, cancel: [order.sequenceNumber],
             }));
         }
+        const collects = this.collectable(walletPk.toBase58(), order.market, new Set([order.id]));
         const withdrawn = await this.appendWithdrawAll(tx, walletPk, ctx, { excludeOrderId: order.id });
         const id = crypto.randomUUID();
         this.pending.set(id, {
             kind: 'cancel', orderId, remainder, market: order.market, wallet: walletPk.toBase58(), createdAt: Date.now(), messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight,
-            moves: withdrawMoves(ctx, withdrawn), fills: [{ orderId, filledAtoms: this.filledSoFar(order) }],
+            moves: withdrawMoves(ctx, withdrawn), fills: [{ orderId, filledAtoms: this.filledSoFar(order) }], collects,
         });
         return { step: 'sign', id, transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')], summary: { title: 'Cancel order', detail: 'Cancels the order and returns its funds to your wallet.' } };
     }
 
     /**
      * Cancel a resting order this server has no record of ("chain:<market>:<sequence number>", as
-     * /api/account lists them) and withdraw everything free in that market. No nonce to advance:
-     * any payout pre-signed for it is held by whichever server placed it, and this cancel makes it
-     * useless. Not in the tax ledger, whose deposits this order never went through.
+     * /api/account lists them) and withdraw everything free in that market. Not in the tax ledger,
+     * whose deposits this order never went through.
      */
     async prepareCancelChainOrder(walletPk, orderId) {
         const [, market, sequenceNumber] = orderId.split(':');
@@ -1300,10 +1183,11 @@ export class OrderService {
             baseTokenProgram: ctx.baseTokenProgram, quoteTokenProgram: ctx.quoteTokenProgram,
             globals: ctx.globals, cancel: [sequenceNumber],
         }));
+        const collects = this.collectable(walletPk.toBase58(), market);
         await this.appendWithdrawAll(tx, walletPk, ctx);
         const id = crypto.randomUUID();
         this.pending.set(id, {
-            kind: 'cancel', orderId: null, market, wallet: walletPk.toBase58(), createdAt: Date.now(), messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight,
+            kind: 'cancel', orderId: null, collects, market, wallet: walletPk.toBase58(), createdAt: Date.now(), messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight,
             moves: [], fills: [],
         });
         return { step: 'sign', id, transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')], summary: { title: 'Cancel order', detail: 'Cancels the order and returns its funds to your wallet.' } };
@@ -1311,8 +1195,7 @@ export class OrderService {
 
     /**
      * Change an open order's price and/or size in ONE transaction: cancel it, place the new one,
-     * return the old order's partial-fill proceeds and any surplus to the wallet, and sign a new
-     * payout. The old payout is voided by advancing its nonce.
+     * and return the old order's partial-fill proceeds and any surplus to the wallet.
      */
     async prepareEdit({ wallet, orderId, price, size, acknowledgePriceRisk = false }) {
         const walletPk = parseWallet(wallet);
@@ -1323,13 +1206,10 @@ export class OrderService {
         if (!(tokenPrice > 0)) throw new UserError('Enter a price above zero');
         await this.checkPriceRisk(old.market, old.side, tokenPrice, acknowledgePriceRisk);
 
-        let ctx = await this.loadContext(walletPk, old.market);
-        if (!ctx.freeNonces.some(n => n.address !== old.nonce) && this.supersedeUnsigned(walletPk.toBase58())) ctx = await this.loadContext(walletPk, old.market);
+        const ctx = await this.loadContext(walletPk, old.market);
         const resting = this.markets.allOrders(old.market).find(o => o.sequenceNumber.toString() === old.sequenceNumber);
         if (!resting) throw new UserError('This order has already filled or left the book.');
         if (old.lastValidSlot && this.markets.slot > old.lastValidSlot) throw new UserError('This order has expired; withdraw it instead.');
-        const nonce = ctx.freeNonces.find(n => n.address !== old.nonce);
-        if (!nonce) throw new UserError('No spare payout account for the edited order. Cancel it and place a new one.');
 
         const isBid = old.isBid;
         const baseAtoms = toAtoms(size, ctx.baseDecimals);
@@ -1351,12 +1231,16 @@ export class OrderService {
         const remaining = BigInt(resting.numBaseAtoms.toString());
         const oldLock = isBid ? quoteForBase(old.mantissa, old.exponent, remaining, true) : remaining;
         const filled = BigInt(old.baseAtoms) - remaining;
-        const oldProceeds = filled > 0n ? (isBid ? filled : quoteForBase(old.mantissa, old.exponent, filled, false)) : 0n;
-        // Free funds already in the seat, minus what other orders' payouts are counting on.
+        const uncollected = filled - BigInt(old.collectedAtoms || '0'); // the rest was withdrawn already
+        const earned = uncollected > 0n ? (isBid ? uncollected : quoteForBase(old.mantissa, old.exponent, uncollected, false)) : 0n;
+        // Free funds already in the seat, minus what belongs to the wallet's other orders.
         const seat = ctx.market.hasSeat(walletPk);
-        const freeLock = seat ? BigInt(ctx.market.getWithdrawableBalanceAtoms(walletPk, lockIsBase).toString()) : 0n;
+        const inSeat = (isBase) => (seat ? BigInt(ctx.market.getWithdrawableBalanceAtoms(walletPk, isBase).toString()) : 0n);
+        const freeLock = inSeat(lockIsBase), freeProceeds = inSeat(!lockIsBase);
+        const oldProceeds = earned < freeProceeds ? earned : freeProceeds; // each fill rounds down
         const reserved = claimReservations(this.store, walletPk.toBase58(), old.market, ctx.market, old.id);
-        const reservedLock = lockIsBase ? reserved.base : reserved.quote;
+        const waiting = waitingProceeds(this.store, walletPk.toBase58(), old.market, ctx.market, old.id);
+        const reservedLock = lockIsBase ? reserved.base + waiting.base : reserved.quote + waiting.quote;
         const available = (freeLock > reservedLock ? freeLock - reservedLock : 0n) + oldLock;
         const depositAtoms = econ.lockAtoms > available ? econ.lockAtoms - available : 0n;
         const surplus = available > econ.lockAtoms ? available - econ.lockAtoms : 0n;
@@ -1374,8 +1258,6 @@ export class OrderService {
         tx.add(...priorityIxs(PLACE_CU));
         tx.add(ataIx({ payer: walletPk, owner: walletPk, mint: ctx.baseMint, tokenProgram: ctx.baseTokenProgram }));
         tx.add(ataIx({ payer: walletPk, owner: walletPk, mint: ctx.quoteMint, tokenProgram: ctx.quoteTokenProgram }));
-        // Voids the old order's pre-signed payout.
-        tx.add(SystemProgram.nonceAdvance({ noncePubkey: new PublicKey(old.nonce), authorizedPubkey: walletPk }));
         if (isNativeMint(lockMint) && depositAtoms > 0n) tx.add(...wrapSolIxs({ owner: walletPk, lamports: depositAtoms }));
         if (depositAtoms > 0n) tx.add(depositIx({ trader: walletPk, market: old.market, mint: lockMint, tokenProgram: lockProgram, amountAtoms: depositAtoms }));
         tx.add(batchUpdateIx({
@@ -1391,11 +1273,6 @@ export class OrderService {
         if (isNativeMint(ctx.baseMint) || isNativeMint(ctx.quoteMint)) tx.add(unwrapSolIx({ owner: walletPk }));
         await this.simulateOrThrow(tx);
 
-        const { claim, nearClaim, fields: nearFields } = await this.buildClaims({
-            walletPk, nonce, market: old.market, proceedsMint, proceedsProgram, isBid, baseAtoms, encoded,
-            tokenPrice: encoded.effectiveTokenPrice, quoteMint: ctx.quoteMint, baseDecimals: ctx.baseDecimals,
-        });
-        const claims = nearClaim ? [claim, nearClaim] : [claim];
         const id = crypto.randomUUID();
         const order = {
             ...Object.fromEntries(Object.entries(old).filter(([k]) => ['wallet', 'venue', 'market', 'baseMint', 'quoteMint', 'baseDecimals', 'quoteDecimals', 'side', 'isBid', 'postOnly', 'lastValidSlot', 'expiresAt'].includes(k))),
@@ -1408,15 +1285,12 @@ export class OrderService {
             lockAtoms: econ.lockAtoms.toString(),
             proceedsMint,
             proceedsIsBase: !lockIsBase,
-            claimAtoms: econ.claimAtoms.toString(),
-            ...nearFields,
-            nonce: nonce.address,
             replaces: old.id,
         };
         this.pending.set(id, {
             kind: 'order', wallet: order.wallet, createdAt: Date.now(), order, replaces: old.id,
-            messages: [tx, ...claims].map(t => t.serializeMessage()),
-            blockhash, lastValidBlockHeight, replenishNonce: null,
+            messages: [tx.serializeMessage()],
+            blockhash, lastValidBlockHeight,
             moves: [
                 { mint: lockMint, atoms: depositAtoms, dir: 'in' },
                 { mint: lockMint, atoms: surplus, dir: 'out' },
@@ -1427,8 +1301,8 @@ export class OrderService {
         return {
             step: 'sign',
             id,
-            transactions: [tx, ...claims].map(t => t.serialize({ requireAllSignatures: false }).toString('base64')),
-            summary: { title: 'Edit order', detail: 'Replaces the order and its automatic payout in one approval.' },
+            transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')],
+            summary: { title: 'Edit order', detail: 'Replaces the order in one approval.' },
         };
     }
 
@@ -1440,11 +1314,11 @@ export class OrderService {
         if (!all.length) throw new UserError('No open orders on this market');
         const batch = all.slice(0, CANCEL_ALL_MAX); // transaction size limit; the rest on a second click
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-        const { tx, moves, fills } = await this.buildCancelTx(walletPk, market, batch, { blockhash, lastValidBlockHeight });
+        const { tx, moves, fills, collects } = await this.buildCancelTx(walletPk, market, batch, { blockhash, lastValidBlockHeight });
         const id = crypto.randomUUID();
         this.pending.set(id, {
             kind: 'cancelAll', orderIds: batch.map(o => o.id), market, wallet: walletPk.toBase58(), createdAt: Date.now(),
-            messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight, moves, fills,
+            messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight, moves, fills, collects,
         });
         return {
             step: 'sign', id,
@@ -1455,15 +1329,14 @@ export class OrderService {
     }
 
     /**
-     * One transaction cancelling `batch` (orders on one market, at most CANCEL_ALL_MAX), voiding
-     * their payouts and withdrawing everything they free to the wallet.
+     * One transaction cancelling `batch` (orders on one market, at most CANCEL_ALL_MAX) and
+     * withdrawing everything the wallet has free there.
      */
     async buildCancelTx(walletPk, market, batch, { blockhash, lastValidBlockHeight }, chainSeqs = []) {
         const ctx = await this.loadContext(walletPk, market);
         const onBook = new Set(this.markets.allOrders(market).map(o => o.sequenceNumber.toString()));
         const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
         tx.add(...priorityIxs(CANCEL_CU + 25_000 * batch.length));
-        for (const o of batch) tx.add(SystemProgram.nonceAdvance({ noncePubkey: new PublicKey(o.nonce), authorizedPubkey: walletPk }));
         const seqs = [...batch.map(o => o.sequenceNumber).filter(seq => seq && onBook.has(seq)), ...chainSeqs.filter(seq => onBook.has(seq))];
         if (seqs.length) {
             tx.add(batchUpdateIx({
@@ -1472,11 +1345,13 @@ export class OrderService {
                 globals: ctx.globals, cancel: seqs,
             }));
         }
-        const withdrawn = await this.appendWithdrawAll(tx, walletPk, ctx, { excludeOrderId: new Set(batch.map(o => o.id)) });
+        const ids = new Set(batch.map(o => o.id));
+        const collects = this.collectable(walletPk.toBase58(), market, ids);
+        const withdrawn = await this.appendWithdrawAll(tx, walletPk, ctx, { excludeOrderId: ids });
         // A market only holding orders this server never recorded: their deposits aren't in its
         // ledger, so neither is the withdrawal (the tax export takes it from the chain).
         const moves = batch.length ? withdrawMoves(ctx, withdrawn) : [];
-        return { tx, moves, fills: batch.map(o => ({ orderId: o.id, filledAtoms: this.filledSoFar(o) })) };
+        return { tx, moves, collects, fills: batch.map(o => ({ orderId: o.id, filledAtoms: this.filledSoFar(o) })) };
     }
 
     /**
@@ -1536,6 +1411,7 @@ export class OrderService {
             messages: txs.map(t => t.serializeMessage()), blockhash, lastValidBlockHeight,
             cancels: cancels.map(c => c.orderIds), cancelCounts: cancels.map(c => c.count), nonceAddresses: accounts.map(a => a.address), refundLamports,
             cancelLedger: cancels.map(c => ({ moves: c.moves, fills: c.fills, market: c.market })),
+            cancelCollects: cancels.map(c => c.collects),
         });
         return {
             step: 'sign', id,
@@ -1555,10 +1431,11 @@ export class OrderService {
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
         const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
         tx.add(...priorityIxs(CANCEL_CU));
+        const collects = this.collectable(walletPk.toBase58(), market);
         const withdrawn = await this.appendWithdrawAll(tx, walletPk, ctx);
         if (!withdrawn) throw new UserError('Nothing to withdraw on this market');
         const id = crypto.randomUUID();
-        this.pending.set(id, { kind: 'withdraw', market, wallet: walletPk.toBase58(), createdAt: Date.now(), messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight, moves: withdrawMoves(ctx, withdrawn) });
+        this.pending.set(id, { kind: 'withdraw', market, wallet: walletPk.toBase58(), createdAt: Date.now(), messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight, moves: withdrawMoves(ctx, withdrawn), collects });
         return { step: 'sign', id, transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')], summary: { title: 'Withdraw to wallet', detail: 'Moves your filled proceeds and leftovers back to your wallet.' } };
     }
 
@@ -1581,7 +1458,7 @@ export class OrderService {
             }
         }
         if (!market.hasSeat(walletPk)) return null;
-        // Leave behind what other open orders' pre-signed claims will need, or they'd come up short.
+        // Leave behind what older open orders' pre-signed payouts will need, or they'd come up short.
         const reserved = claimReservations(this.store, walletPk.toBase58(), ctx.marketAddress, market, excludeOrderId);
         const sub = (a, b) => (a > b ? a - b : 0n);
         const base = sub(BigInt(market.getWithdrawableBalanceAtoms(walletPk, true).toString()), reserved.base);
