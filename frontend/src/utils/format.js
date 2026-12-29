@@ -55,3 +55,11 @@ export function toInputString(value, decimals) {
   if (!isFinite(value) || value <= 0) return '';
   return Number(value.toFixed(Math.min(decimals, 10))).toString();
 }
+
+/** The same, never rounded up: for spending "100%" of a balance. */
+export function toInputStringDown(value, decimals) {
+  if (!isFinite(value) || value <= 0) return '';
+  const d = Math.min(decimals, 10);
+  const rounded = Number(value.toFixed(d));
+  return (rounded > value ? toInputString(rounded - 10 ** -d, d) : rounded.toString());
+}

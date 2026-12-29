@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { ammTicker, createDatafeed } from '../services/datafeed';
-import { formatAmount } from '../utils/format';
+import { formatAmount, priceDecimals } from '../utils/format';
+import { createOrderBoxes } from './chartOrderBoxes';
 import { reportError } from '../services/report';
 import { useTheme } from '../theme';
 import './TradingViewChart.css';
@@ -88,6 +89,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   const [ready, setReady] = useState(0); // bumps when the chart is ready or shows a new market
   const linesRef = useRef(new Map());     // order id -> { key, line }   (open orders)
   const fillsRef = useRef(new Map());     // order id -> shape           (filled orders)
+  const boxesRef = useRef(null);          // the boxes on those lines (drag, ✕)
   const handlersRef = useRef({});
   handlersRef.current = { onCancelOrder, onMoveOrder };
   onTradeRef.current = onTrade;
@@ -146,6 +148,8 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     generationRef.current++;
     startedRef.current = false;
     readyRef.current = false;
+    boxesRef.current?.destroy();
+    boxesRef.current = null;
     widgetRef.current?.remove();
     widgetRef.current = null;
   }, []);
@@ -197,10 +201,11 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     } catch (err) {
       reportError('chart_orders_failed', err); // drawing orders is a nicety; never break the chart
     }
-  }, [orders, address, ready]);
+  }, [orders, address, ready, theme]);
 
   // Our licence is Advanced Charts: the Trading Platform's order lines aren't available, so open
-  // orders are plain horizontal-line drawings (drag one to change the price) and fills are arrows.
+  // orders are plain horizontal-line drawings with a box of ours on each (chartOrderBoxes.js; drag
+  // either to change the price), and fills are arrows.
   function drawOrders(chart) {
     const here = (orders || []).filter(o => o.market === address);
     const open = new Map(here.filter(o => LINE_STATUSES.has(o.status)).map(o => [o.id, o]));
@@ -220,20 +225,19 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       const entry = { key: lineKey(o, address), entityId: null, order: o };
       linesRef.current.set(o.id, entry);
       const color = o.status === 'expired' ? MUTED : o.side === 'buy' ? BID : ASK;
-      const left = o.remaining != null ? o.remaining : o.size;
       chart.createShape({ price: o.price }, {
         shape: 'horizontal_line',
         // Orders found only on-chain can't be edited here (no payout of ours to replace).
-        text: `${o.side === 'buy' ? 'Buy' : 'Sell'} ${formatQty(left)}${o.status === 'expired' ? ' · expired' : o.status === 'open' && o.source !== 'chain' ? ' · drag to edit' : ''}`,
         lock: o.status !== 'open' || o.source === 'chain',
         disableSave: true,
         disableUndo: true,
-        overrides: { linecolor: color, linestyle: 2, linewidth: 1, showLabel: true, textcolor: color, horzLabelsAlign: 'left', vertLabelsAlign: 'bottom', fontsize: 11, bold: true },
+        overrides: { linecolor: color, linestyle: 2, linewidth: 1 },
       }).then((entityId) => {
         if (entry.dead) { removeEntity(entityId); return; }
         entry.entityId = entityId;
       }).catch(() => linesRef.current.delete(o.id));
     }
+    drawBoxes([...open.values()]);
 
     for (const [id, holder] of fillsRef.current) {
       if (!filled.has(id) || holder.address !== address) {
@@ -262,6 +266,38 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     }
   }
 
+  function drawBoxes(open) {
+    boxesRef.current ||= createOrderBoxes({
+      getChart: () => (readyRef.current ? widgetRef.current?.activeChart() : null),
+      getDocument: () => containerRef.current?.querySelector('iframe')?.contentDocument,
+      onMove: (id, price) => { const o = linesRef.current.get(id)?.order; if (o) handlersRef.current.onMoveOrder?.(o, price); },
+      onCancel: (id) => { const o = linesRef.current.get(id)?.order; if (o) handlersRef.current.onCancelOrder?.(o); },
+    });
+    boxesRef.current.set(open.map((o) => {
+      const expired = o.status === 'expired', resting = o.status === 'open';
+      return {
+        id: o.id,
+        key: `${lineKey(o, address)}|${theme}`,
+        label: `${o.side === 'buy' ? 'Buy' : 'Sell'}${expired ? ' · expired' : resting ? '' : '…'}`,
+        quantity: formatQty(o.remaining ?? o.size),
+        color: expired ? MUTED : o.side === 'buy' ? BID : ASK,
+        background: CHART_THEME[theme].bg,
+        movable: resting && o.source !== 'chain',
+        cancelTitle: expired ? 'Withdraw to your wallet' : resting ? 'Cancel order' : null,
+        // Follows the line while that is being dragged.
+        getPrice: () => {
+          const entityId = linesRef.current.get(o.id)?.entityId;
+          try {
+            const at = entityId && widgetRef.current.activeChart().getShapeById(entityId).getPoints()[0]?.price;
+            return at > 0 ? at : o.price;
+          } catch {
+            return o.price;
+          }
+        },
+      };
+    }));
+  }
+
   // Dragging an order's line opens the edit dialog at the new price; the line snaps back until
   // the edit is signed (then it's redrawn at the new price).
   useEffect(() => {
@@ -275,11 +311,12 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
         try {
           price = widget.activeChart().getShapeById(entityId).getPoints()[0]?.price;
         } catch { /* shape gone */ }
-        try { widget.activeChart().removeEntity(entityId); } catch { /* ignore */ }
+        // Once the chart is done with this drag: removing its line mid-event throws inside it.
+        setTimeout(() => { try { widget.activeChart().removeEntity(entityId); } catch { /* ignore */ } }, 0);
         entry.dead = true;
         linesRef.current.delete(id);
         setReady(r => r + 1); // redraw at the order's real price
-        if (price > 0 && Math.abs(price / entry.order.price - 1) > 1e-6) handlersRef.current.onMoveOrder?.(entry.order, price);
+        if (price > 0 && Math.abs(price / entry.order.price - 1) > 1e-6) handlersRef.current.onMoveOrder?.(entry.order, Number(price.toFixed(priceDecimals(price))));
         return;
       }
     };
@@ -287,7 +324,8 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     return () => {
       try { widget.unsubscribe('drawing_event', onDrawing); } catch { /* widget gone */ }
     };
-  }, [ready > 0]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Again on every bump: the first can be the toolbar's, before the chart itself is ready.
+  }, [ready]);
 
   return (
     <div className="tv-wrap">

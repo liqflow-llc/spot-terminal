@@ -19,6 +19,9 @@
 .of-check { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; cursor: pointer; }
 .of-check input { accent-color: var(--accent); }
 .of-avail { display: flex; justify-content: space-between; font-size: 12px; }
+.of-avail-all { padding: 0; border: 0; background: none; color: inherit; font-size: inherit; cursor: pointer; }
+.of-avail-all:hover:not(:disabled) { color: var(--accent); }
+.of-avail-all:disabled { cursor: default; }
 .of-field { display: flex; align-items: center; height: 40px; background: var(--panel-2); border: 1px solid var(--border-2); border-radius: var(--radius); padding: 0 10px; gap: 8px; }
 .of-field:focus-within { border-color: var(--accent); }
 .of-field-label { color: var(--muted); font-size: 12px; width: 48px; flex-shrink: 0; }

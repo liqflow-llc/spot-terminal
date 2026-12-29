@@ -5,7 +5,7 @@ import Modal from './Modal.jsx';
 import { useToast } from './Toasts.jsx';
 import { postJSON } from '../services/api';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
-import { formatAmount, formatPrice, toInputString } from '../utils/format';
+import { formatAmount, formatPrice, toInputStringDown } from '../utils/format';
 import { reportError } from '../services/report';
 import TokenRiskNote from './TokenRiskNote.jsx';
 import { useTokenRisk } from '../hooks/useTokenRisk';
@@ -75,7 +75,7 @@ export default function MarketOrder({ market, side, account, onPlaced }) {
   const insufficient = available != null && a > available + 1e-12;
   const badSlippage = customSlippage !== '' && !(Number(customSlippage) > 0 && Number(customSlippage) <= MAX_SLIPPAGE_PCT);
 
-  const setPercent = (pct) => available && setAmount(toInputString((available * pct) / 100, inToken.decimals));
+  const setPercent = (pct) => available && setAmount(toInputStringDown((available * pct) / 100, inToken.decimals));
 
   const confirmRisk = (detail) => new Promise(resolve => setRiskPrompt({ resolve, detail })).finally(() => setRiskPrompt(null));
 
@@ -125,7 +125,9 @@ export default function MarketOrder({ market, side, account, onPlaced }) {
     <>
       <div className="of-avail">
         <span className="muted">Available</span>
-        <span className="num">{available == null ? '—' : `${formatAmount(available)} ${inToken.symbol}`}</span>
+        <button type="button" className="of-avail-all num" title="Use all of it" onClick={() => setPercent(100)} disabled={!available}>
+          {available == null ? '—' : `${formatAmount(available)} ${inToken.symbol}`}
+        </button>
       </div>
 
       <label className="of-field">

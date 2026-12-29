@@ -1,7 +1,7 @@
 // Transaction failure modes: the things that go wrong between "prepare" and "landed" when a real
 // person and a real wallet are in the loop. They're the hardest bugs to reproduce by hand, so each
 // one is reproduced here on purpose:
-//   - approving slower than a blockhash lives (~60-90 s on mainnet): a clear message, nothing
+//   - approving slower than a blockhash lives (~30 s on mainnet): a clear message, nothing
 //     changes, and the signed transaction can never land later
 //   - rejecting or abandoning a request, a wallet that changes the transaction, the wrong signer,
 //     double submits
@@ -10,7 +10,7 @@
 // Every failure must reach the user as a clear message (a UserError), never "Something went wrong".
 //
 // Self-contained: starts its own validator with 50 ms slots (8 ticks/slot) so a blockhash expires
-// in ~8 s instead of ~60-90 s.
+// in ~8 s instead of ~30 s.
 //
 //   cd backend && node test/tx-e2e.mjs [path-to-chrome]
 // Needs: network access (clones the Manifest program from mainnet), a test build of the frontend
@@ -71,6 +71,7 @@ const { OrderStore } = await import('../src/orders/orderStore.js');
 const { OrderService, UserError } = await import('../src/orders/orderService.js');
 const { Keeper, loadKeeperKeypair } = await import('../src/orders/keeper.js');
 const { Ledger } = await import('../src/orders/ledger.js');
+const { default: bs58 } = await import('bs58');
 const { assertNoNonce, makeLegacy } = await import('./lib/legacyOrder.mjs');
 
 async function airdrop(pk, sol) {
@@ -339,6 +340,45 @@ await test('Not enough SOL to place an order: a clear message', async () => {
     await expectUserError(service.prepareOrder({ wallet: w, market: mBQ, side: 'sell', price: '95', size: '1' }), /Not enough SOL/);
 });
 
+await test('Sent, but the network never picks it up: the user is told so, and nothing changed', async () => {
+    const prepared = await service.prepareOrder({ wallet, market: mBQ, side: 'sell', price: '80', size: '1' });
+    const before = await walletState();
+    const real = connection.sendRawTransaction;
+    let sends = 0;
+    connection.sendRawTransaction = async (raw) => { sends++; return bs58.encode(Transaction.from(raw).signature); };
+    try {
+        await expectUserError(submit(prepared), /didn't pick up this transaction.*weren't charged/);
+    } finally {
+        connection.sendRawTransaction = real;
+    }
+    assert.ok(sends > 1, `kept sending it (${sends} times)`);
+    assert.deepEqual(await walletState(), before);
+});
+
+await test('Dropped at first, then lands because it is sent again: one order', async () => {
+    const prepared = await service.prepareOrder({ wallet, market: mBQ, side: 'sell', price: '81', size: '1' });
+    const real = connection.sendRawTransaction;
+    let sends = 0;
+    connection.sendRawTransaction = async (raw, opts) => (++sends === 1 ? bs58.encode(Transaction.from(raw).signature) : real.call(connection, raw, opts));
+    try {
+        const res = await submit(prepared);
+        assert.equal(store.get(res.orderId).status, 'open');
+        await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
+    } finally {
+        connection.sendRawTransaction = real;
+    }
+});
+
+await test('Landed, but reported as expired: treated as done, not as "nothing happened"', async () => {
+    const prepared = await service.prepareOrder({ wallet, market: mBQ, side: 'sell', price: '82', size: '1' });
+    const real = connection.confirmTransaction;
+    connection.confirmTransaction = async (s, c) => { await real.call(connection, s, c); throw new Error(`Signature ${s.signature} has expired: block height exceeded.`); };
+    let res;
+    try { res = await submit(prepared); } finally { connection.confirmTransaction = real; }
+    assert.equal(store.get(res.orderId).status, 'open');
+    await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
+});
+
 let lastOrder;
 await test('Close account approved too slowly: clear message, the order stays open, accounts kept', async () => {
     lastOrder = await legacy(await placeOrder({ market: mBQ, side: 'sell', price: '1.5', size: '1' }));
@@ -447,6 +487,21 @@ await test('UI: first order is one approval; too slow in the wallet → clear me
         await clickText('.of-submit', 'Sell');
         await toastSays('order placed', 60_000);
         assert.equal(await page.evaluate(() => window.__signCount), approvals + 1, 'one approval');
+
+        log('UI: creating a market, approved too slowly: the dialog says so, and Try again opens the market');
+        const FRESH = await spl.createMint(connection, taker, taker.publicKey, null, 6);
+        await page.goto(`${base}/trade/${FRESH.toBase58()}-${QUOTE.toBase58()}`, { waitUntil: 'domcontentloaded' });
+        await clickText('.no-market-notice button', 'Create');
+        await page.waitForFunction(() => document.querySelector('.modal')?.textContent.includes('network rent'), { timeout: 30000 });
+        await sleep(10_000); // reading the dialog for longer than a blockhash lives costs nothing
+        await page.evaluate(() => { window.__wallet.delayMs = 12_000; });
+        await clickText('.modal button', 'Create market');
+        await page.waitForFunction(() => /took too long to approve/.test(document.querySelector('.modal .cm-error')?.textContent || ''), { timeout: 60000 });
+        await page.evaluate(() => { window.__wallet.delayMs = 0; });
+        await clickText('.modal button', 'Try again');
+        await page.waitForFunction(() => /^\/trade\/[^-]+$/.test(location.pathname) && !document.querySelector('.modal'), { timeout: 60000 });
+        const made = await (await fetch(`${base}/api/markets/${page.url().split('/trade/')[1]}`)).json();
+        assert.equal(made.base?.mint, FRESH.toBase58(), 'the new market is open');
     } catch (err) {
         // What the user was looking at, and what the server said.
         const toasts = await page?.evaluate(() => [...document.querySelectorAll('.toast')].map(t => t.textContent)).catch(() => []);

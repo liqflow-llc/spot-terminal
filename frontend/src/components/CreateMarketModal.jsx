@@ -86,9 +86,22 @@ export default function CreateMarketModal({ initialBase = '', initialQuote = nul
   }
 
   async function create() {
-    const { prepared } = stage;
+    let { prepared } = stage;
+    setError(null);
     setStage({ step: 'signing', prepared });
     try {
+      // Prepared again on the click: a transaction only lives about half a minute, and reading this
+      // dialog (or an attempt that failed) uses that up. If an earlier attempt did create the
+      // market after all, the server says so, and we go there instead of making a second one.
+      const shown = prepared.summary.costSol;
+      postJSON('/api/tx/abandon', { id: prepared.id }).catch(() => {});
+      prepared = await postJSON('/api/markets/create', { wallet: publicKey.toBase58(), baseMint: base.data.token.mint, quoteMint: quote.mint });
+      if (prepared.step === 'exists') { go(prepared.market); return; }
+      if (prepared.summary.costSol > shown * 1.05) {
+        setError('The cost changed. Check it, then create the market.');
+        setStage({ step: 'confirm', prepared });
+        return;
+      }
       const res = await signAndSubmit(prepared, signAllTransactions);
       toast({ kind: 'success', title: `${base.data.token.symbol}/${quote.symbol} market created`, message: 'Place the first order to start the book.', link: explorerTx(res.signature) });
       go(res.market);
@@ -120,7 +133,7 @@ export default function CreateMarketModal({ initialBase = '', initialQuote = nul
       actions={(
         <>
           {stage.step === 'confirm' || stage.step === 'signing'
-            ? <button type="button" className="btn" disabled={busy} onClick={() => setStage({ step: 'form' })}>Back</button>
+            ? <button type="button" className="btn" disabled={busy} onClick={() => { setError(null); setStage({ step: 'form' }); }}>Back</button>
             : <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>}
           {trading ? (
             <button type="button" className="btn primary" disabled={!ready} onClick={trade}>{pair ? `Trade ${pair}` : 'Trade'}</button>
@@ -129,16 +142,19 @@ export default function CreateMarketModal({ initialBase = '', initialQuote = nul
               ? <button type="button" className="btn primary" onClick={() => go(presetQuote.market)}>Open {pair} market</button>
               : <button type="button" className="btn primary" disabled={!ready || busy} onClick={prepare}>{stage.step === 'preparing' ? 'Preparing…' : publicKey ? 'Continue' : 'Connect wallet'}</button>
           ) : (
-            <button type="button" className="btn primary" disabled={busy} onClick={create}>{stage.step === 'signing' ? 'Approve in your wallet…' : 'Create market'}</button>
+            <button type="button" className="btn primary" disabled={busy} onClick={create}>{stage.step === 'signing' ? 'Approve in your wallet…' : error ? 'Try again' : 'Create market'}</button>
           )}
         </>
       )}
     >
       {stage.step === 'confirm' || stage.step === 'signing' ? (
+        <>
         <p>
           Opens a new zero-fee {pair} order book on Manifest that anyone can trade. One-time cost of{' '}
           <strong>{stage.prepared.summary.costSol.toFixed(4)} SOL</strong> (network rent, not refundable).
         </p>
+        {error && <p className="cm-error" role="alert">{error}</p>}
+        </>
       ) : (
         <div className="cm-form">
           <label className="cm-label" htmlFor="cm-base">{trading ? 'Token to buy or sell' : 'Token to trade (base)'}</label>

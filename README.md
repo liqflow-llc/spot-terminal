@@ -35,7 +35,7 @@ Activity and book quality, measured on-chain from mainnet on October 4, 2026:
 ## Wallet abstraction
 
 Users never wrap SOL or deposit by hand. Every approval is one ordinary transaction, valid for
-about a minute; nothing is signed in advance or kept for later.
+half a minute; nothing is signed in advance or kept for later.
 
 - **Placing an order** creates token accounts, wraps SOL if needed, claims a Manifest seat, deposits
   what the order locks (using what already waits in that market first), places it, and sends
@@ -184,7 +184,7 @@ cd frontend && npm run build:test && cd ../backend && node test/ui-e2e.mjs
 ```
 
 Transaction failure modes have their own suite, which starts its own validator with 50 ms slots
-(a blockhash dies in ~8 s instead of ~60-90 s) so slow approvals reproduce in seconds:
+(a blockhash dies in ~8 s instead of ~30 s) so slow approvals reproduce in seconds:
 
 ```bash
 cd frontend && npm run build:test && cd ../backend && node test/tx-e2e.mjs

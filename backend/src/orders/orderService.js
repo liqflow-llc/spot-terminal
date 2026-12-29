@@ -1,6 +1,7 @@
 // Builds, verifies and submits Manifest order transactions.
 //
-// Every transaction is an ordinary one: signed now, sent now, and void about a minute later.
+// Every transaction is an ordinary one: signed now, sent now, and void 150 blocks after it was
+// prepared (about half a minute at 0.2 s a block).
 //  - Placing an order: create token accounts, wrap SOL if needed, claim a seat, deposit exactly
 //    what the order locks, place it, unwrap leftover SOL.
 //  - Manifest credits fills to the trader's balance inside the market, and only the owner's
@@ -37,7 +38,9 @@ const PREPARE_TTL_MS = 3 * 60 * 1000;
 const CREATE_MARKET_CU = 100_000;
 const MAX_SLIPPAGE_BPS = 1000;
 const CANCEL_ALL_MAX = 6;
-const SLOT_SECONDS = 0.4; // Solana's target slot time; real slots run a little slower, so expiry errs late
+const SLOT_SECONDS_FALLBACK = 0.22; // if the RPC can't say (it was 0.4 until Solana sped up in 2026)
+const SLOT_TIME_CACHE_MS = 10 * 60 * 1000;
+const RESEND_MS = 2000;
 const MAX_EXPIRY_SECONDS = 30 * 24 * 3600;
 const QUOTE_CACHE_MS = 3000;
 const SWAP_MAX_PRIORITY_LAMPORTS = 1_000_000; // cap on Jupiter's priority fee (0.001 SOL)
@@ -51,6 +54,22 @@ export function adverseDeviation(side, price, reference) {
 }
 
 const NOT_ENOUGH_SOL = 'Not enough SOL in your wallet to pay for this transaction (network fee and account rent). Nothing was sent.';
+
+let slotTime = { at: 0, seconds: SLOT_SECONDS_FALLBACK };
+/** How long a slot takes now, measured over the last hour: an order's expiry is set in slots. */
+export async function slotSeconds() {
+    if (Date.now() - slotTime.at < SLOT_TIME_CACHE_MS) return slotTime.seconds;
+    try {
+        const samples = await connection.getRecentPerformanceSamples(60);
+        const slots = samples.reduce((t, s) => t + s.numSlots, 0), seconds = samples.reduce((t, s) => t + s.samplePeriodSecs, 0);
+        if (slots > 0 && seconds > 0) slotTime = { at: Date.now(), seconds: seconds / slots };
+    } catch (err) {
+        log.warn('orders', 'slot_time_failed', { msg: errorDetail(err) });
+    }
+    return slotTime.seconds;
+}
+
+const NEVER_LANDED = "The network didn't pick up this transaction before it expired, so nothing changed and you weren't charged. Please try again.";
 
 /** What a failed send means for the user; null if it isn't one we can explain. */
 function explainSendError(err) {
@@ -401,7 +420,7 @@ export class OrderService {
         if (expiresInSeconds != null) {
             const secs = Number(expiresInSeconds);
             if (!(secs >= 60 && secs <= MAX_EXPIRY_SECONDS)) throw new UserError('Pick an expiry between 1 minute and 30 days');
-            lastValidSlot = (await connection.getSlot('confirmed')) + Math.ceil(secs / SLOT_SECONDS);
+            lastValidSlot = (await connection.getSlot('confirmed')) + Math.ceil(secs / await slotSeconds());
             expiresAt = Date.now() + secs * 1000;
         }
 
@@ -539,19 +558,45 @@ export class OrderService {
     }
 
     async send(tx, { blockhash, lastValidBlockHeight }) {
-        let signature, res;
+        let signature, res, resend;
         try {
-            signature = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 3 });
+            const raw = tx.serialize();
+            signature = await connection.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 3 });
+            // Transactions get dropped on the way to a block, and this one only has seconds left:
+            // keep sending it until it lands. It's the same transaction, so it can only land once.
+            resend = setInterval(() => connection.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {}), RESEND_MS);
             res = await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
         } catch (err) {
-            // E.g. a transaction is only valid for ~60-90 s after it was prepared, and approving it
-            // in the wallet took longer than that. Nothing happened on chain.
+            // It was sent, but expired before we saw it land. Ask the chain which it was: saying
+            // "nothing happened" about one that landed would have the user do it twice.
+            if (signature) {
+                const status = await this.landed(signature);
+                if (status && !status.err) return signature;
+                if (status?.err) throw new UserError(`Transaction failed: ${JSON.stringify(status.err)}`);
+                if (/block height exceeded|has expired/i.test(err.message)) throw Object.assign(new UserError(NEVER_LANDED), { cause: err });
+                throw err;
+            }
+            // E.g. a transaction is only valid for 150 blocks after it was prepared, and approving
+            // it in the wallet took longer than that. Nothing happened on chain.
             const explained = explainSendError(err);
             if (explained) throw Object.assign(new UserError(explained), { cause: err });
             throw err;
+        } finally {
+            clearInterval(resend);
         }
         if (res.value.err) throw new UserError(`Transaction failed: ${JSON.stringify(res.value.err)}`);
         return signature;
+    }
+
+    /** A sent transaction's status once it's in a block (null: it isn't). */
+    async landed(signature) {
+        for (let i = 0; i < 3; i++) {
+            const res = await connection.getSignatureStatuses([signature], { searchTransactionHistory: true }).catch(() => null);
+            const status = res?.value?.[0];
+            if (status && (status.err || status.confirmationStatus !== 'processed')) return status;
+            await new Promise(r => setTimeout(r, 700));
+        }
+        return null;
     }
 
     /** Send signed transactions; logs one line per outcome so problems show up in the logs. */

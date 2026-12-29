@@ -72,7 +72,7 @@ export default function TradePage() {
         </div>
         <main className={`trade-grid show-${mobileTab.toLowerCase()}`}>
           <section className="panel area-book">
-            {noMarket ? <NoMarketPanel market={market} /> : <OrderBook book={book} market={market} onPick={pickPrice} />}
+            {noMarket ? <NoMarketPanel market={market} /> : <OrderBook book={book} market={market} orders={account?.orders} onPick={pickPrice} />}
           </section>
           <section className="panel area-chart">
             <ErrorBoundary name="chart">

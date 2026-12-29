@@ -8,7 +8,7 @@ import { NoMarketNotice } from './NoMarketPanel.jsx';
 import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
-import { formatAmount, formatPrice, priceDecimals, toInputString } from '../utils/format';
+import { formatAmount, formatPrice, priceDecimals, toInputString, toInputStringDown } from '../utils/format';
 import '../legal/Legal.css';
 import { REPO_URL } from '../brand';
 import './OrderForm.css';
@@ -126,9 +126,9 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
     if (!available) return;
     if (side === 'buy') {
       if (!(p > 0)) return;
-      setAmount(toInputString(((available * pct) / 100) / p, base.decimals));
+      setAmount(toInputStringDown(((available * pct) / 100) / p, base.decimals));
     } else {
-      setAmount(toInputString((available * pct) / 100, base.decimals));
+      setAmount(toInputStringDown((available * pct) / 100, base.decimals));
     }
   };
 
@@ -244,7 +244,9 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
       <div className={`of-limit ${noMarket ? 'blocked' : ''}`} inert={noMarket}>
       <div className="of-avail">
         <span className="muted">Available</span>
-        <span className="num">{available == null ? '—' : `${formatAmount(available)} ${side === 'buy' ? quote.symbol : base.symbol}`}</span>
+        <button type="button" className="of-avail-all num" title="Use all of it" onClick={() => setPercent(100)} disabled={!available}>
+          {available == null ? '—' : `${formatAmount(available)} ${side === 'buy' ? quote.symbol : base.symbol}`}
+        </button>
       </div>
 
       <Field label="Price" unit={quote.symbol} value={price} onChange={editPrice} />

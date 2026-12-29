@@ -27,6 +27,15 @@
 .ob-msg:hover { color: var(--accent); }
 @media (hover: none) { .ob-msg { display: none; } }
 
+/* A price where you have an order: an arrow on the row's left edge (the message icon takes its
+   place on hover), and the row outlined. */
+.ob-row-wrap.mine { --mine: var(--bid); }
+.ob-row-wrap.mine.ask { --mine: var(--ask); }
+.ob-row-wrap.mine::after { content: ''; position: absolute; inset: 0; border: 1px solid var(--mine); border-radius: 3px; pointer-events: none; }
+.ob-row-wrap.mine .ob-row { font-weight: 600; }
+.ob-mine { position: absolute; left: 3px; top: 5px; z-index: 1; border: 5px solid transparent; border-left: 6px solid var(--mine); border-right: 0; pointer-events: none; }
+@media (hover: hover) { .ob-row-wrap:hover .ob-mine { opacity: 0; } }
+
 .ob-traders { position: fixed; z-index: 60; width: 250px; padding: 10px 12px; background: var(--panel-2); border: 1px solid var(--border-2); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35); font-size: 12px; }
 .ob-traders-title { font-weight: 600; margin-bottom: 6px; }
 .ob-traders ul { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow-y: auto; }

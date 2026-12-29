@@ -27,7 +27,32 @@ function group(levels, tick, isBid) {
   return [...out.values()].sort((a, b) => (isBid ? b[0] - a[0] : a[0] - b[0]));
 }
 
-export default function OrderBook({ book, market, onPick }) {
+/**
+ * The wallet's own resting orders, by book row: "ask|0.016" -> { size, markets }. Orders on an
+ * inverted market of the pair (USDC/ANSEM) show in the book turned around, so they are here too.
+ */
+function ownLevels(orders, market, tick) {
+  const out = new Map();
+  if (!market) return out;
+  for (const o of orders || []) {
+    if (o.status !== 'open' && o.status !== 'replacing') continue;
+    const left = o.remaining ?? o.size;
+    if (!(left > 0) || !(o.price > 0)) continue;
+    const inverted = o.baseMint === market.quote.mint && o.quoteMint === market.base.mint;
+    if (!inverted && !(o.baseMint === market.base.mint && o.quoteMint === market.quote.mint)) continue;
+    const isBid = (o.side === 'buy') !== inverted;
+    const price = Number((inverted ? 1 / o.price : o.price).toPrecision(10)); // as the server keys its levels
+    const [[level]] = group([[price, left, {}]], tick, isBid);
+    const key = `${isBid ? 'bid' : 'ask'}|${level}`;
+    const own = out.get(key) || { size: 0, markets: new Set() };
+    own.size += inverted ? left * o.price : left;
+    own.markets.add(`manifest:${o.market}`);
+    out.set(key, own);
+  }
+  return out;
+}
+
+export default function OrderBook({ book, market, orders, onPick }) {
   const bodyRef = useRef(null);
   const [rows, setRows] = useState(12);
   const ref = book?.bestBid ?? book?.bestAsk ?? market?.last;
@@ -61,6 +86,8 @@ export default function OrderBook({ book, market, onPick }) {
     return { asks: a, bids: b, maxCum: Math.max(a.at(-1)?.cum || 0, b.at(-1)?.cum || 0) };
   }, [book, tick, rows]);
 
+  const own = useMemo(() => ownLevels(orders, market, tick), [orders, market, tick]);
+
   const sourceCount = book?.sources?.length || 0;
   const hasArcher = book?.sources?.some(s => s.venue === 'archer' && s.market) && [...(book?.bids || []), ...(book?.asks || [])].some(l => Object.keys(l[2]).some(id => id.startsWith('archer:')));
   const spread = book?.bestAsk && book?.bestBid ? book.bestAsk - book.bestBid : null;
@@ -69,8 +96,13 @@ export default function OrderBook({ book, market, onPick }) {
   const [traders, setTraders] = useState(null); // { rect, side, price, lo, hi }
   useEffect(() => setTraders(null), [market?.address, tick]);
 
-  const row = (l, side) => (
-    <div className="ob-row-wrap" key={`${side}${l.price}`}>
+  const row = (l, side) => {
+    // Only once the book has it: a row at that price can be someone else's until then.
+    const at = own.get(`${side}|${l.price}`);
+    const mine = at && [...at.markets].some(id => l.sources[id]) ? at : null;
+    return (
+    <div className={`ob-row-wrap ${mine ? `mine ${side}` : ''}`} key={`${side}${l.price}`} title={mine ? `Your order: ${formatAmount(mine.size)} ${market.base.symbol}` : undefined}>
+      {mine && <span className="ob-mine" role="img" aria-label="Your order is here" />}
       <button
         type="button"
         className={`ob-row ${side}`}
@@ -101,7 +133,8 @@ export default function OrderBook({ book, market, onPick }) {
         </button>
       )}
     </div>
-  );
+    );
+  };
 
   return (
     <>
