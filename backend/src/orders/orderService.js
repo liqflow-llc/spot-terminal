@@ -38,7 +38,9 @@ const PREPARE_TTL_MS = 3 * 60 * 1000;
 const CREATE_MARKET_CU = 100_000;
 const MAX_SLIPPAGE_BPS = 1000;
 const CANCEL_ALL_MAX = 6;
-const COLLECT_ALL_MAX = 10; // markets (one transaction each) per Collect all; the rest on another go
+const MARKETS_MAX = 10; // markets (one transaction each) per Collect all / Cancel all; the rest on another go
+const CONFIRMING_MAX_MS = 5 * 60 * 1000; // how long an order's own transaction can leave its outcome unknown
+const STILL_CONFIRMING = 'Your last order on this market is still being confirmed. Please try again in a few seconds.';
 // An open order filled all but this share is "collected": what's left is too little for anyone to take.
 export const DUST_LEFT = 0.001;
 const SLOT_SECONDS_FALLBACK = 0.22; // if the RPC can't say (it was 0.4 until Solana sped up in 2026)
@@ -129,8 +131,7 @@ function describePending(p) {
     if (p.kind === 'swap') return { in: p.result?.inAmount, out: p.result?.outAmount, price: p.result?.price };
     if (p.kind === 'smart') return { now_in: p.swap?.result?.inAmount, now_out: p.swap?.result?.outAmount, now_price: p.swap?.result?.price, rest: p.order?.baseAtoms, limit: p.order?.price, market: short(p.market) };
     if (p.kind === 'cancel') return { order: p.orderId };
-    if (p.kind === 'collectAll') return { markets: p.parts?.map(x => short(x.market)).join(',') };
-    if (p.kind === 'cancelAll') return { orders: p.orderIds?.length };
+    if (p.kind === 'collectAll' || p.kind === 'cancelAll') return { markets: p.parts?.map(x => short(x.market)).join(','), orders: p.parts?.reduce((n, x) => n + x.count, 0) };
     if (p.kind === 'createMarket') return { market: short(p.market) };
     if (p.kind === 'closePayout') return { accounts: p.nonceAddresses?.length, sol: p.refundLamports / 1e9 };
     if (p.kind === 'closeAccount') return { cancels: p.cancels?.flat().length, accounts: p.nonceAddresses?.length, sol: p.refundLamports / 1e9 };
@@ -253,6 +254,7 @@ export class OrderService {
         this.referencePrice = referencePrice; // async (marketAddress) => price | null
         this.store = store;
         this.keeperPubkey = keeperPubkey;
+        this.keeper = null; // decides which orders have filled (orders/keeper.js); set by the server
         this.pending = new Map(); // prepared-but-unsigned transactions, by id
         this.quoteCache = new Map(); // Jupiter quotes, briefly, so preview + order don't double-fetch
         setInterval(() => {
@@ -323,6 +325,27 @@ export class OrderService {
         this.store.update(orderId, { status: 'cancelled', ...fields, claimTx: undefined, nearClaimTx: undefined });
     }
 
+    /**
+     * Whether some order of the wallet on this market can't be told filled from resting yet: it's
+     * being placed, its number on the book isn't known, or it left the book and the keeper hasn't
+     * judged it. What waits in the market may be its proceeds, so it's not offered to collect:
+     * taking them first would leave the order recorded as unfilled. The keeper is asked first, so
+     * this and the order's status always come from the same check of the same data.
+     */
+    outcomeUnknown(wallet, address) {
+        const unknown = () => {
+            const open = this.store.forWallet(wallet).filter(o => o.market === address && !o.claimTx && (o.status === 'open' || o.status === 'placing'));
+            if (!open.length) return false;
+            const onBook = new Set(this.markets.allOrders(address).map(o => o.sequenceNumber.toString()));
+            return open.some(o => (o.sequenceNumber
+                ? !onBook.has(o.sequenceNumber) && !o.missingSince
+                : Date.now() - o.createdAt < CONFIRMING_MAX_MS));
+        };
+        if (!unknown()) return false;
+        this.keeper?.checkMarket(address);
+        return unknown();
+    }
+
     // ---------- context ----------
 
     async loadContext(walletPk, marketAddress) {
@@ -334,6 +357,8 @@ export class OrderService {
         );
         const [baseInfo, quoteInfo, baseGlobal, quoteGlobal, walletInfo] = infos;
         if (!baseInfo || !quoteInfo) throw new Error('Market mints not found');
+        // Funds are about to move: first record what filled, on the very data they're read from.
+        await this.keeper?.settle(marketAddress, walletPk.toBase58());
 
         return {
             market,
@@ -682,16 +707,7 @@ export class OrderService {
             return { ok: true, signature, cancelled, refundedSol: pending.refundLamports / 1e9 };
         }
 
-        if (pending.kind === 'cancelAll') {
-            this.refuseIfPayingOut(pending.orderIds);
-            const signature = await this.send(txs[0], pending);
-            this.recordLanded({ kind: 'cancelAll', wallet: pending.wallet, sig: signature, moves: pending.moves, fills: pending.fills, market: pending.market });
-            for (const orderId of pending.orderIds) this.markCancelled(orderId, { cancelSignature: signature });
-            this.markCollected(pending.collects, signature);
-            return { ok: true, signature, cancelled: pending.orderIds.length };
-        }
-
-        if (pending.kind === 'collectAll') {
+        if (pending.kind === 'collectAll' || pending.kind === 'cancelAll') {
             // Independent transactions, one per market: send them together, and one that fails
             // doesn't stop the others.
             const results = await Promise.all(pending.parts.map(async (part, i) => {
@@ -708,7 +724,7 @@ export class OrderService {
                     await this.markets.refresh(market).catch(() => {});
                     return { market, signature };
                 } catch (err) {
-                    log.warn('orders', 'collect_market_failed', { wallet: short(pending.wallet), market: short(market), msg: errorDetail(err) });
+                    log.warn('orders', `${pending.kind}_market_failed`, { wallet: short(pending.wallet), market: short(market), msg: errorDetail(err) });
                     return { market, err };
                 }
             }));
@@ -716,6 +732,7 @@ export class OrderService {
             if (!landed.length) throw results[0].err;
             return {
                 ok: true, signature: landed[0].signature, collected: landed,
+                cancelled: pending.parts.filter(p => landed.some(l => l.market === p.market)).reduce((n, p) => n + p.count, 0),
                 failed: results.filter(r => r.err).map(({ market, err }) => ({ market, error: err instanceof UserError ? err.message : 'Something went wrong, please try again.' })),
             };
         }
@@ -1217,6 +1234,7 @@ export class OrderService {
         const remainder = order.status === 'claimed' && order.remainderOnBook;
         if (order.status !== 'open' && order.status !== 'expired' && !remainder) throw new UserError(`Order is ${order.status}`);
         const ctx = await this.loadContext(walletPk, order.market);
+        if (order.status === 'unclaimed') throw new UserError('This order just filled completely, so there is nothing to cancel. Collect it instead.');
         // Expired orders are hidden by the SDK but still hold funds until cancelled.
         const onBook = order.sequenceNumber && this.markets.allOrders(order.market)
             .some(o => o.sequenceNumber.toString() === order.sequenceNumber);
@@ -1384,34 +1402,13 @@ export class OrderService {
         };
     }
 
-    /** Cancel the wallet's open (and expired) orders on a market and withdraw everything. */
-    async prepareCancelAll({ wallet, market }) {
-        const walletPk = parseWallet(wallet);
-        const all = this.store.forWallet(walletPk.toBase58())
-            .filter(o => o.market === market && (o.status === 'open' || o.status === 'expired'));
-        if (!all.length) throw new UserError('No open orders on this market');
-        const batch = all.slice(0, CANCEL_ALL_MAX); // transaction size limit; the rest on a second click
-        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-        const { tx, moves, fills, collects } = await this.buildCancelTx(walletPk, market, batch, { blockhash, lastValidBlockHeight });
-        const id = crypto.randomUUID();
-        this.pending.set(id, {
-            kind: 'cancelAll', orderIds: batch.map(o => o.id), market, wallet: walletPk.toBase58(), createdAt: Date.now(),
-            messages: [tx.serializeMessage()], blockhash, lastValidBlockHeight, moves, fills, collects,
-        });
-        return {
-            step: 'sign', id,
-            transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')],
-            remaining: all.length - batch.length,
-            summary: { title: `Cancel ${batch.length} order${batch.length === 1 ? '' : 's'}`, detail: 'Cancels them and returns their funds to your wallet.' },
-        };
-    }
-
     /**
      * One transaction cancelling `batch` (orders on one market, at most CANCEL_ALL_MAX) and
      * withdrawing everything the wallet has free there.
      */
-    async buildCancelTx(walletPk, market, batch, { blockhash, lastValidBlockHeight }, chainSeqs = []) {
+    async buildCancelTx(walletPk, market, wanted, { blockhash, lastValidBlockHeight }, chainSeqs = []) {
         const ctx = await this.loadContext(walletPk, market);
+        const batch = wanted.filter(o => o.status !== 'unclaimed'); // just found to have filled: only collected
         const onBook = new Set(this.markets.allOrders(market).map(o => o.sequenceNumber.toString()));
         const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
         tx.add(...priorityIxs(CANCEL_CU + 25_000 * batch.length));
@@ -1429,7 +1426,7 @@ export class OrderService {
         // A market only holding orders this server never recorded: their deposits aren't in its
         // ledger, so neither is the withdrawal (the tax export takes it from the chain).
         const moves = batch.length || !chainSeqs.length ? withdrawMoves(ctx, withdrawn) : [];
-        return { tx, ctx, withdrawn, moves, collects, fills: batch.map(o => ({ orderId: o.id, filledAtoms: this.filledSoFar(o) })) };
+        return { tx, ctx, batch, withdrawn, moves, collects, fills: batch.map(o => ({ orderId: o.id, filledAtoms: this.filledSoFar(o) })) };
     }
 
     /**
@@ -1516,7 +1513,7 @@ export class OrderService {
         const targets = [];
         for (const address of new Set([...seats, ...mine.map(o => o.market), ...expiredElsewhere.map(o => o.market)])) {
             const market = this.markets.get(address);
-            if (!market?.hasSeat(walletPk)) continue;
+            if (!market?.hasSeat(walletPk) || this.outcomeUnknown(wallet, address)) continue;
             const left = new Map(this.markets.allOrders(address).map(o => [o.sequenceNumber.toString(), BigInt(o.numBaseAtoms.toString())]));
             const batch = [];
             for (const o of mine) {
@@ -1525,48 +1522,78 @@ export class OrderService {
                 const dust = o.status === 'open' && !o.nearClaimTx && resting > 0n && Number(resting) / Number(o.baseAtoms) <= DUST_LEFT;
                 if (o.status === 'expired' || dust || (o.status === 'claimed' && resting > 0n)) batch.push(o);
             }
-            const chainSeqs = expiredElsewhere.filter(o => o.market === address && left.has(o.sequenceNumber)).map(o => o.sequenceNumber);
+            const chain = expiredElsewhere.filter(o => o.market === address && left.has(o.sequenceNumber));
             const reserved = claimReservations(this.store, wallet, address, market, new Set(batch.map(o => o.id)));
             const free = BigInt(market.getWithdrawableBalanceAtoms(walletPk, true).toString()) > reserved.base
                 || BigInt(market.getWithdrawableBalanceAtoms(walletPk, false).toString()) > reserved.quote;
-            if (free || chainSeqs.length || batch.some(o => left.has(o.sequenceNumber))) targets.push({ market: address, batch, chainSeqs });
+            if (free || chain.length || batch.some(o => left.has(o.sequenceNumber))) targets.push({ market: address, batch, chain });
         }
         return targets;
     }
 
-    /**
-     * Collect everything collectTargets() finds, in one approval: one transaction per market. The
-     * summary lists exactly what the transactions move, for the user to check before signing.
-     */
+    /** Collect everything collectTargets() finds, in one approval. */
     async prepareCollectAll({ wallet }) {
         const walletPk = parseWallet(wallet);
         const targets = this.collectTargets(walletPk, await this.chainAccount(walletPk));
+        return this.prepareMarkets(walletPk, targets, { kind: 'collectAll', title: 'Collect all', nothing: 'There is nothing to collect right now.' });
+    }
+
+    /**
+     * Cancel the wallet's open and expired orders, on one market or (without `market`) on every
+     * one, and withdraw everything it has there, in one approval.
+     */
+    async prepareCancelAll({ wallet, market = null }) {
+        const walletPk = parseWallet(wallet);
+        const byMarket = new Map();
+        const target = (m) => byMarket.get(m) || byMarket.set(m, { market: m, batch: [], chain: [] }).get(m);
+        for (const o of this.store.forWallet(walletPk.toBase58())) {
+            if ((o.status === 'open' || o.status === 'expired') && (!market || o.market === market)) target(o.market).batch.push(o);
+        }
+        for (const o of (await this.chainAccount(walletPk)).orders) if (!market || o.market === market) target(o.market).chain.push(o);
+        return this.prepareMarkets(walletPk, [...byMarket.values()], { kind: 'cancelAll', title: 'Cancel all', nothing: market ? 'No open orders on this market' : 'No open orders' });
+    }
+
+    /**
+     * One transaction per market in `targets` ({ market, batch: [order], chain: [order this server
+     * has no record of] }), cancelling those orders and withdrawing everything free there. The
+     * summary lists exactly what the transactions do, for the user to check before signing.
+     */
+    async prepareMarkets(walletPk, targets, { kind, title, nothing }) {
         const blockhash = targets.length ? await connection.getLatestBlockhash('confirmed') : null;
-        let firstError = null, later = Math.max(0, targets.length - COLLECT_ALL_MAX);
-        const built = await Promise.all(targets.slice(0, COLLECT_ALL_MAX).map(async (t) => {
-            const batch = t.batch.slice(0, CANCEL_ALL_MAX);
-            const chainSeqs = t.chainSeqs.slice(0, CANCEL_ALL_MAX - batch.length);
-            const cut = batch.length + chainSeqs.length < t.batch.length + t.chainSeqs.length;
+        let firstError = null;
+        const later = { markets: Math.max(0, targets.length - MARKETS_MAX), orders: 0 }; // not covered this time
+        const count = (t) => t.batch.length + t.chain.length;
+        for (const t of targets.slice(MARKETS_MAX)) later.orders += count(t);
+        const built = await Promise.all(targets.slice(0, MARKETS_MAX).map(async (t) => {
+            const batch = t.batch.slice(0, CANCEL_ALL_MAX); // transaction size limit
+            const chain = t.chain.slice(0, CANCEL_ALL_MAX - batch.length);
+            const cut = count(t) - batch.length - chain.length;
             try {
-                const part = await this.buildCancelTx(walletPk, t.market, batch, blockhash, chainSeqs);
-                if (!part.withdrawn) return null; // collected in the meantime
-                if (cut) later += 1;
-                return { ...part, market: t.market, batch, chainSeqs };
+                const part = await this.buildCancelTx(walletPk, t.market, batch, blockhash, chain.map(o => o.sequenceNumber));
+                if (part.tx.instructions.length <= 2) return null; // only the fee settings: settled in the meantime
+                if (cut) { later.markets += 1; later.orders += cut; }
+                const left = new Map(this.markets.allOrders(t.market).map(o => [o.sequenceNumber.toString(), Number(o.numBaseAtoms.toString())]));
+                const orders = [...part.batch, ...chain].map(o => ({
+                    id: o.id, side: o.side, price: Number(o.price), status: o.status,
+                    size: (left.get(o.sequenceNumber) ?? 0) / 10 ** part.ctx.baseDecimals, // what's still unfilled
+                }));
+                return { ...part, market: t.market, orders };
             } catch (err) {
-                log.warn('orders', 'collect_market_skipped', { wallet: short(walletPk.toBase58()), market: short(t.market), msg: errorDetail(err) });
+                log.warn('orders', `${kind}_market_skipped`, { wallet: short(walletPk.toBase58()), market: short(t.market), msg: errorDetail(err) });
                 firstError ??= err;
-                later += 1;
+                later.markets += 1;
+                later.orders += count(t);
                 return null;
             }
         }));
         const parts = built.filter(Boolean);
-        if (!parts.length) throw firstError || new UserError('There is nothing to collect right now.');
+        if (!parts.length) throw firstError || new UserError(nothing);
         const id = crypto.randomUUID();
         this.pending.set(id, {
-            kind: 'collectAll', wallet: walletPk.toBase58(), createdAt: Date.now(), ...blockhash,
+            kind, wallet: walletPk.toBase58(), createdAt: Date.now(), ...blockhash,
             messages: parts.map(p => p.tx.serializeMessage()),
             parts: parts.map(p => ({
-                market: p.market, moves: p.moves, fills: p.fills, collects: p.collects,
+                market: p.market, moves: p.moves, fills: p.fills, collects: p.collects, count: p.orders.length,
                 batch: p.batch.map(o => ({ id: o.id, remainder: o.status === 'claimed' })),
             })),
         });
@@ -1574,16 +1601,12 @@ export class OrderService {
             step: 'sign', id,
             transactions: parts.map(p => p.tx.serialize({ requireAllSignatures: false }).toString('base64')),
             summary: {
-                title: 'Collect all',
-                markets: parts.map(({ market, ctx, withdrawn, batch, chainSeqs }) => ({
-                    market,
-                    base: { mint: ctx.baseMint, amount: Number(withdrawn.base) / 10 ** ctx.baseDecimals },
-                    quote: { mint: ctx.quoteMint, amount: Number(withdrawn.quote) / 10 ** ctx.quoteDecimals },
-                    // Orders this takes off the book: they no longer trade, but still hold funds.
-                    expired: batch.filter(o => o.status === 'expired').length + chainSeqs.length,
-                    leftovers: batch.filter(o => o.status !== 'expired').length,
+                title, later,
+                markets: parts.map(({ market, ctx, withdrawn, orders }) => ({
+                    market, orders,
+                    base: { mint: ctx.baseMint, amount: Number(withdrawn?.base ?? 0n) / 10 ** ctx.baseDecimals },
+                    quote: { mint: ctx.quoteMint, amount: Number(withdrawn?.quote ?? 0n) / 10 ** ctx.quoteDecimals },
                 })),
-                later, // markets not (fully) covered this time
             },
         };
     }
@@ -1592,6 +1615,7 @@ export class OrderService {
     async prepareWithdraw({ wallet, market }) {
         const walletPk = parseWallet(wallet);
         const ctx = await this.loadContext(walletPk, market);
+        if (this.outcomeUnknown(walletPk.toBase58(), market)) throw new UserError(STILL_CONFIRMING);
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
         const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
         tx.add(...priorityIxs(CANCEL_CU));

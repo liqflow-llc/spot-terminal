@@ -128,6 +128,12 @@ const orders = new OrderService({
 });
 const keeper = new Keeper({ markets, store: orderStore, keypair: keeperKeypair, ledger });
 orders.onPlaced = (id) => keeper.track(id);
+orders.keeper = keeper;
+
+// Pages open on a wallet hear about its orders the moment something changes (a fill, an expiry),
+// instead of on their next refresh.
+const walletPages = new Map(); // wallet -> Set of functions to call
+orderStore.onChange = (o) => walletPages.get(o.wallet)?.forEach(fn => fn());
 
 // ---------- push notifications for order events ----------
 const notifier = new Notifier();
@@ -619,6 +625,36 @@ app.get('/api/stream', (req, res) => {
     });
 });
 
+const accountStreamsPerIp = new Map();
+app.get('/api/account/stream', (req, res) => {
+    let wallet;
+    try {
+        wallet = new PublicKey(String(req.query.wallet)).toBase58();
+    } catch {
+        return res.status(400).end();
+    }
+    const ip = clientIp(req);
+    if ((accountStreamsPerIp.get(ip) || 0) >= MAX_STREAMS_PER_IP) return res.status(429).end();
+    accountStreamsPerIp.set(ip, (accountStreamsPerIp.get(ip) || 0) + 1);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    res.write(': ok\n\n');
+    // One change is several saves in a row: tell the page once.
+    let timer = null;
+    const changed = () => { timer ??= setTimeout(() => { timer = null; res.write('event: orders\ndata: {}\n\n'); }, 300); };
+    if (!walletPages.has(wallet)) walletPages.set(wallet, new Set());
+    walletPages.get(wallet).add(changed);
+    const ping = setInterval(() => res.write(': ping\n\n'), 20000);
+    req.on('close', () => {
+        const left = (accountStreamsPerIp.get(ip) || 1) - 1;
+        if (left > 0) accountStreamsPerIp.set(ip, left); else accountStreamsPerIp.delete(ip);
+        clearTimeout(timer);
+        clearInterval(ping);
+        const pages = walletPages.get(wallet);
+        pages?.delete(changed);
+        if (!pages?.size) walletPages.delete(wallet);
+    });
+});
+
 // Account view for one wallet on one market: wallet balances, balances held in the market, orders.
 app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
     let walletPk;
@@ -630,6 +666,7 @@ app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
     const wallet = walletPk.toBase58();
     const address = String(req.query.market || '');
     const s = markets.summary(address) || (isPairId(address) ? await pairSummary(address) : null);
+    judgeFills(wallet);
     const out = { orders: orderStore.forWallet(wallet).slice(0, 100).map(publicOrder), wallet: null, inMarket: null };
     if (s) {
         const market = markets.get(address);
@@ -666,6 +703,13 @@ app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
     res.set('Cache-Control', 'no-cache');
     res.json(out);
 });
+
+// Record any fill our copy of the markets already shows, so an answer never offers to collect money
+// from an order it still lists as open.
+function judgeFills(wallet) {
+    const open = orderStore.forWallet(wallet).filter(o => o.status === 'open');
+    for (const address of new Set(open.map(o => o.market))) orders.outcomeUnknown(wallet, address);
+}
 
 // The chain is the record of what's open: every Manifest market lists each resting order with
 // its trader. Orders of this wallet that this server has no record of (placed through another
@@ -890,16 +934,16 @@ const writeLimit = rateLimit('write', 30, 60_000);
 app.post('/api/orders/prepare', writeLimit, handle(body => (body.takeViaJupiter && !body.postOnly ? orders.prepareSmartLimit(body) : orders.prepareOrder(body))));
 app.post('/api/orders/cancel', writeLimit, handle(body => orders.prepareCancel(body)));
 app.post('/api/orders/edit', writeLimit, handle(body => orders.prepareEdit(body)));
-app.post('/api/orders/cancel-all', writeLimit, handle(body => orders.prepareCancelAll(body)));
+app.post('/api/orders/cancel-all', writeLimit, handle(async body => withSymbols(await orders.prepareCancelAll(body))));
 app.post('/api/orders/withdraw', writeLimit, handle(body => orders.prepareWithdraw(body)));
-app.post('/api/orders/collect-all', writeLimit, handle(async (body) => {
-    const prepared = await orders.prepareCollectAll(body);
+app.post('/api/orders/collect-all', writeLimit, handle(async body => withSymbols(await orders.prepareCollectAll(body))));
+function withSymbols(prepared) {
     for (const m of prepared.summary.markets) {
         for (const side of [m.base, m.quote]) side.symbol = registry.display(side.mint).symbol;
         m.symbol = `${m.base.symbol}/${m.quote.symbol}`;
     }
     return prepared;
-}));
+}
 app.post('/api/markets/create', writeLimit, handle(body => orders.prepareCreateMarket(body)));
 app.get('/api/push/key', (req, res) => res.json({ publicKey: notifier.publicKey }));
 app.post('/api/push/subscribe', writeLimit, handle(async ({ wallet, subscription }) => {
@@ -1051,6 +1095,7 @@ app.get('/api/account/funds', rateLimit('account', 40, 60_000), (req, res) => {
         return res.status(400).json({ error: 'Invalid wallet' });
     }
     const wallet = walletPk.toBase58();
+    judgeFills(wallet);
     const mine = orderStore.forWallet(wallet);
     const open = mine.filter(o => o.status === 'open' || o.status === 'expired');
     const remainders = mine.filter(o => o.status === 'claimed' && o.remainderOnBook);
@@ -1085,7 +1130,8 @@ app.get('/api/account/funds', rateLimit('account', 40, 60_000), (req, res) => {
         });
     }
     res.set('Cache-Control', 'no-cache');
-    res.json({ markets: out });
+    const collectable = orders.collectTargets(walletPk, { seats: seatMarkets(walletPk), orders: chainOnlyOrders(walletPk, mine) }).length;
+    res.json({ markets: out, collectable });
 });
 
 app.get('/api/payout-accounts', rateLimit('account', 40, 60_000), async (req, res) => {

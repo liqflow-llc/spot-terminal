@@ -5,6 +5,7 @@ import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
 import TopBar from './TopBar.jsx';
 import Modal from './Modal.jsx';
 import { useToast } from './Toasts.jsx';
+import CollectAllButton from './CollectAllButton.jsx';
 import { getJSON, postJSON } from '../services/api';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
 import { CONTACT_EMAIL } from '../legal/legalMeta.js';
@@ -13,6 +14,7 @@ import './AccountPage.css';
 import { reportError } from '../services/report';
 import { formatAmount } from '../utils/format';
 import { usePushNotifications } from '../hooks/usePushNotifications';
+import { useOrderEvents } from '../hooks/useOrderEvents';
 import { useTheme } from '../theme';
 import { setPageTitle } from '../pageTitle';
 import { BRAND, REPO_URL } from '../brand';
@@ -59,11 +61,18 @@ export default function AccountPage() {
 
   // Fill proceeds and leftovers waiting in Manifest markets (in the wallet's seat there).
   const [funds, setFunds] = useState(null);
+  const [collectable, setCollectable] = useState(null); // markets with something for Collect all
   const loadFunds = useCallback(() => {
-    if (!wallet) return setFunds(null);
-    getJSON(`/api/account/funds?wallet=${wallet}`).then(r => setFunds(r.markets)).catch(() => setFunds([]));
+    if (!wallet) { setCollectable(null); return setFunds(null); }
+    getJSON(`/api/account/funds?wallet=${wallet}`).then((r) => { setFunds(r.markets); setCollectable(r.collectable); }).catch(() => setFunds([]));
   }, [wallet]);
   useEffect(loadFunds, [loadFunds]);
+  useOrderEvents(wallet, loadFunds);
+  useEffect(() => {
+    const onVisible = () => { if (document.visibilityState === 'visible') loadFunds(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [loadFunds]);
 
   async function moveFunds(m) {
     setBusy(`funds:${m.market}`);
@@ -139,7 +148,10 @@ export default function AccountPage() {
         <h1>Account</h1>
 
         <section className="account-card">
-          <h2>Waiting in markets</h2>
+          <div className="account-card-head">
+            <h2>Waiting in markets</h2>
+            {wallet && <CollectAllButton wallet={wallet} collectable={collectable} disabled={!!busy} onDone={() => { loadFunds(); setChanged(c => c + 1); }} />}
+          </div>
           <p className="muted">
             What your orders have bought or sold waits here until you withdraw it to your wallet. Only you can move it.
           </p>

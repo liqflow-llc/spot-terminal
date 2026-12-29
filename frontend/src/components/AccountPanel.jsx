@@ -9,7 +9,8 @@ import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
 import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
-import CollectAllModal from './CollectAllModal.jsx';
+import CollectAllButton from './CollectAllButton.jsx';
+import SettleAllModal from './SettleAllModal.jsx';
 
 // Orders that still hold something: resting, or filled and waiting for a withdraw ('unclaimed').
 const OPEN = new Set(['placing', 'open', 'unclaimed', 'claiming', 'expired', 'replacing']);
@@ -52,7 +53,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   const [tab, setTab] = useState(TABS[0]);
   const [busy, setBusy] = useState(null);
   const [editing, setEditing] = useState(null);
-  const [collecting, setCollecting] = useState(false);
+  const [cancelling, setCancelling] = useState(null); // Cancel all's dialog: { market } (null: every market)
   const [allMarkets, setAllMarkets] = useState(true); // open orders: every market, or only this one
 
   const orders = account?.orders || [];
@@ -114,9 +115,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   }, [action]);
   // A filled order's proceeds: withdraws everything waiting on its market.
   const collect = (o) => run(o.id, { url: '/api/orders/withdraw', body: { market: o.market } }, 'Withdrawn to wallet');
-  // Cancel all covers the orders this server placed (on-chain-only ones are cancelled one by one).
-  const cancellable = open.filter(o => o.market === market?.address && o.source !== 'chain' && (o.status === 'open' || o.status === 'expired'));
-  const cancelAll = () => run('cancel-all', { url: '/api/orders/cancel-all', body: { market: market.address } }, 'Orders cancelled, funds returned');
+  // Cancel all covers what's listed: every market's orders, or this one's.
+  const cancellable = shownOpen.filter(o => o.status === 'open' || o.status === 'expired');
   const withdraw = () => run('withdraw', { url: '/api/orders/withdraw', body: { market: market.address } }, 'Withdrawn to wallet');
 
   return (
@@ -136,14 +136,11 @@ export default function AccountPanel({ account, market, wallet, onChange, action
           </label>
         )}
         {tab === 'Open orders' && wallet && (
-          // The hover text is on a wrapper: not every browser shows a disabled button's own.
-          <span className="ap-collect" title={!account ? undefined : account.collectable ? 'Move everything your orders have bought or sold, on every market, to your wallet' : "There's nothing to collect"}>
-            <button type="button" className="btn small primary ap-collect-all" disabled={!account?.collectable || !!busy} onClick={() => setCollecting(true)}>Collect all</button>
-          </span>
+          <CollectAllButton wallet={wallet} collectable={account ? account.collectable : null} disabled={!!busy} onDone={onChange} />
         )}
         {tab === 'Open orders' && cancellable.length > 1 && (
-          <button type="button" className="btn small" disabled={busy === 'cancel-all'} onClick={cancelAll} title="Cancel every open order on this market and return the funds">
-            {busy === 'cancel-all' ? '…' : `Cancel all (${cancellable.length})`}
+          <button type="button" className="btn small" disabled={!!busy} onClick={() => setCancelling({ market: allMarkets ? null : market?.address })} title={`Cancel every open order ${allMarkets ? 'on every market' : 'on this market'} and return the funds`}>
+            {`Cancel all (${cancellable.length})`}
           </button>
         )}
         </div>
@@ -177,7 +174,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
           </div>
         )}
       </div>
-      {collecting && wallet && <CollectAllModal key={wallet} wallet={wallet} onClose={() => setCollecting(false)} onDone={onChange} />}
+      {cancelling && wallet && <SettleAllModal key={wallet} mode="cancel" wallet={wallet} market={cancelling.market} onClose={() => setCancelling(null)} onDone={onChange} />}
       {editing && <EditOrderModal order={editing} onClose={() => setEditing(null)} onDone={onChange} />}
     </>
   );
@@ -230,7 +227,7 @@ function OrdersTable({ orders, market, onCancel, onCollect, onEdit, busy, empty 
               </td>
               {onCancel && <td className="num muted">{o.status === 'expired' ? 'expired' : o.status === 'unclaimed' ? '—' : (expiresIn(o) || 'never')}</td>}
               <td className="r ap-actions">
-                {onEdit && o.status === 'open' && o.source !== 'chain' && !isDustLeft(o) && o.market === market?.address && (
+                {onEdit && o.status === 'open' && o.source !== 'chain' && !isDustLeft(o) && (
                   <button type="button" className="btn small" disabled={!!busy} onClick={() => onEdit(o)}>Edit</button>
                 )}
                 {onCancel && o.status === 'unclaimed' && (

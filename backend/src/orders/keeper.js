@@ -41,7 +41,7 @@ export class Keeper extends EventEmitter {
         this.keypair = keypair;
         this.releases = new Map(); // market -> release fn for its live subscription
         this.inFlight = new Set();
-        this.backfilling = new Set(); // order ids whose sequence number is being looked up
+        this.backfilling = new Map(); // order id -> its sequence number lookup in progress
     }
 
     start() {
@@ -93,9 +93,9 @@ export class Keeper extends EventEmitter {
 
     /** Find a placed order's missing sequence number (the RPC lagged when it was placed). */
     backfillSequence(order) {
-        if (!order.placeSignature || this.backfilling.has(order.id)) return;
-        this.backfilling.add(order.id);
-        placedSequenceNumber(order.placeSignature, { tries: 1 }).then((placed) => {
+        if (this.backfilling.has(order.id)) return this.backfilling.get(order.id);
+        if (!order.placeSignature) return Promise.resolve();
+        const lookup = placedSequenceNumber(order.placeSignature, { tries: 1 }).then((placed) => {
             if (!placed?.sequenceNumber) {
                 log.warn('keeper', 'sequence_still_missing', { order: order.id, sig: order.placeSignature });
                 return;
@@ -104,18 +104,33 @@ export class Keeper extends EventEmitter {
             const taken = takerFill(placed, order);
             if (taken) recordFill({ ledger: this.ledger, store: this.store, order: this.store.get(order.id), filledAtoms: taken.baseAtoms, quoteAtoms: taken.quoteAtoms });
             log.info('keeper', 'sequence_backfilled', { order: order.id, sequenceNumber: placed.sequenceNumber });
-        }).finally(() => this.backfilling.delete(order.id));
+            this.checkMarket(order.market); // it may have filled in the meantime
+        }).catch(err => log.warn('keeper', 'backfill_failed', { order: order.id, msg: errorDetail(err) }))
+            .finally(() => this.backfilling.delete(order.id));
+        this.backfilling.set(order.id, lookup);
+        return lookup;
+    }
+
+    /**
+     * Bring a wallet's orders on a market up to date before its funds there are moved: once the
+     * proceeds are gone, there's no telling a filled order from a cancelled one.
+     */
+    async settle(marketAddress, wallet) {
+        const unknown = this.store.active().filter(o => o.market === marketAddress && o.wallet === wallet && o.status === 'open' && !o.sequenceNumber);
+        await Promise.all(unknown.map(o => this.backfillSequence(o)));
+        this.checkMarket(marketAddress);
     }
 
     checkMarket(marketAddress) {
         const market = this.markets.get(marketAddress);
         if (!market) return;
         const slot = this.markets.slot;
+        const dataSlot = this.markets.dataSlots?.get(marketAddress) ?? slot;
         const resting = new Map([...market.bids(), ...market.asks()].map(o => [o.sequenceNumber.toString(), o]));
         for (const order of this.store.active()) {
             if (order.market !== marketAddress || order.status !== 'open') continue;
             // Don't judge an order against market data older than the order itself.
-            if (order.placeSlot && slot < order.placeSlot) continue;
+            if (order.placeSlot && dataSlot < order.placeSlot) continue;
             // Without a sequence number we can't tell whether the order is still resting, and the
             // seat may hold other funds, so never claim blind: look it up from the place transaction.
             if (!order.sequenceNumber) {
@@ -132,6 +147,7 @@ export class Keeper extends EventEmitter {
                 if (filled > BigInt(order.filledAtoms || '0')) recordFill({ ledger: this.ledger, store: this.store, order, filledAtoms: filled });
             }
             const left = onBook ? BigInt(onBook.numBaseAtoms.toString()) : 0n;
+            if (onBook && order.missingSince) this.store.update(order.id, { missingSince: undefined });
             if (!order.claimTx && !expired && onBook) {
                 if (left > 0n && left * DUST_DIVISOR <= BigInt(order.baseAtoms) && !order.almostFilledAt) {
                     this.store.update(order.id, { almostFilledAt: Date.now() });

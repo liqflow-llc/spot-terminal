@@ -48,7 +48,9 @@ half a minute; nothing is signed in advance or kept for later.
   nobody will take offers Collect, which cancels the rest and moves everything to the wallet.
 - **Collect all** (Open orders) does that for every market at once: it lists what will arrive, then sends
   one transaction per market under a single approval. Expired orders and slivers are closed; orders still
-  trading are left alone.
+  trading are left alone. A fill is only offered once the order is known to have filled, by the same check
+  that records it (`orders/keeper.js`), so what's collected and what's in the history can't disagree.
+- **Cancel all** works the same way, for every market or only the open one.
 - **Cancelling or editing** also collects what's waiting in that market.
 
 Until December 29, 2026 each order also signed a durable-nonce *claim* that the keeper submitted

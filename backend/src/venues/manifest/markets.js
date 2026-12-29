@@ -6,7 +6,7 @@
 // - Every market is re-scanned every minute, fetching only the accounts that changed since the
 //   last scan (Helius getProgramAccountsV2 with changedSinceSlot): about 2 credits a scan.
 // - Markets someone is looking at are polled together in one getMultipleAccounts call every few
-//   seconds; markets that only have a pending payout are polled more slowly.
+//   seconds; markets that only have open orders are polled a little more slowly.
 // - Trades are inferred by comparing successive snapshots (see inferFills.js).
 // - 24h volume comes from Manifest's on-chain lifetime quote-volume counter: we snapshot it
 //   hourly and subtract the snapshot from ~24h ago.
@@ -164,7 +164,7 @@ export class ManifestMarkets extends EventEmitter {
 
     /**
      * Keep `address` fresh. Viewers (someone has the page open) are polled every
-     * config.viewPollMs; watchers (only a pending payout) every config.watchPollMs.
+     * config.viewPollMs; watchers (only open orders) every config.watchPollMs.
      * Returns a release function.
      */
     subscribe(address, { viewer = true } = {}) {
@@ -187,17 +187,21 @@ export class ManifestMarkets extends EventEmitter {
     async poll() {
         if (this.polling) return;
         const now = Date.now();
-        const due = [];
+        const due = [], watched = [];
         for (const [address, sub] of this.subscriptions) {
             if (sub.viewers + sub.watchers === 0) continue;
+            watched.push(address);
             const every = sub.viewers > 0 ? config.viewPollMs : config.watchPollMs;
             if (now - sub.polledAt >= every) due.push(address);
         }
         if (!due.length) return;
+        // A call costs the same for 1 account or 100: read everything watched while at it. That
+        // also keeps the markets in step, instead of each costing its own calls.
+        const list = watched.length <= MAX_ACCOUNTS_PER_CALL ? watched : due;
         this.polling = true;
         try {
-            for (let i = 0; i < due.length; i += MAX_ACCOUNTS_PER_CALL) {
-                const chunk = due.slice(i, i + MAX_ACCOUNTS_PER_CALL);
+            for (let i = 0; i < list.length; i += MAX_ACCOUNTS_PER_CALL) {
+                const chunk = list.slice(i, i + MAX_ACCOUNTS_PER_CALL);
                 const res = await connection.getMultipleAccountsInfoAndContext(chunk.map(a => new PublicKey(a)), 'confirmed');
                 this.slot = Math.max(this.slot, res.context.slot);
                 chunk.forEach((address, j) => {

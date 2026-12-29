@@ -166,11 +166,15 @@ try {
     await shot('2-paid-out');
 
     step('Closing the account with an order still open: confirm, one approval, order cancelled');
+    const baseNow = async () => BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(BASE, user.publicKey))).value.amount);
+    const baseBeforeOrder = await baseNow();
     await setField('Price', '9');
     await setField('Amount', '1');
     await clickText('.of-submit', 'Sell');
-    await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].filter(t => t.textContent.includes('order placed')).length >= 1 && window.__signCount === 3, { timeout: 60000 });
-    const baseBeforeClose = BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(BASE, user.publicKey))).value.amount);
+    // (Not the "order placed" toast: the first order's can still be on screen.)
+    await clickText('.tab', 'Open orders');
+    await page.waitForFunction(() => window.__signCount === 3 && [...document.querySelectorAll('.ap-table tbody tr')].some(r => r.textContent.includes('Open')), { timeout: 60000 });
+    if (baseBeforeOrder - await baseNow() !== 1_000_000n) throw new Error('the open order should hold 1 BASE');
     await clickText('.topnav-item', 'Account');
     await page.waitForFunction(() => document.querySelector('.account-warning')?.textContent.includes('cancels your 1 open order'), { timeout: 20000 });
     await clickText('.account-card button', 'Close account');
@@ -179,8 +183,8 @@ try {
     await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('Account closed')), { timeout: 60000 });
     await page.waitForFunction(() => [...document.querySelectorAll('.account-card')].some(c => c.textContent.includes('Nothing to close')), { timeout: 20000 });
     if (await page.evaluate(() => window.__signCount) !== 4) throw new Error('closing the account should be exactly one approval');
-    const baseAfterClose = BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(BASE, user.publicKey))).value.amount);
-    if (baseAfterClose - baseBeforeClose !== 1_000_000n) throw new Error(`the cancelled order's 1 BASE should be back (got ${baseAfterClose - baseBeforeClose})`);
+    const baseAfterClose = await baseNow();
+    if (baseAfterClose !== baseBeforeOrder) throw new Error(`the cancelled order's 1 BASE should be back (${baseBeforeOrder - baseAfterClose} missing)`);
 
     step('Tax reports: the Account page offers a CSV per tax app, and the Koinly one holds this history');
     await page.waitForFunction(() => document.querySelectorAll('.tax-apps a').length === 5, { timeout: 20000 });
@@ -326,6 +330,8 @@ try {
     await placeSell('11', '1');
     await shot('6c-open-orders');
     await clickText('.panel-title button', 'Cancel all');
+    await page.waitForFunction(() => document.querySelector('.settle-table')?.textContent.includes('at 11'), { timeout: 30000 }); // lists them first
+    await clickText('.modal button', 'Cancel orders');
     await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('Orders cancelled')), { timeout: 60000 });
     await page.waitForFunction(() => document.querySelector('.ap-body')?.textContent.includes('No open orders'), { timeout: 30000 });
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { getJSON } from '../services/api';
+import { useOrderEvents } from './useOrderEvents';
 
 const POLL_MS = 10_000;
 
@@ -26,6 +27,8 @@ export function useAccount(wallet, market) {
     document.addEventListener('visibilitychange', onVisible);
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [wallet, market, refresh]);
+
+  useOrderEvents(wallet, refresh);
 
   return { account, refresh };
 }

@@ -24,12 +24,6 @@
 .ap-title-actions { display: flex; gap: 10px; align-items: center; }
 .ap-check { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; white-space: nowrap; cursor: pointer; }
 .ap-check input { accent-color: var(--accent); }
-.ap-collect { display: inline-flex; cursor: not-allowed; }
-.ap-collect-all:disabled { pointer-events: none; background: transparent; border-color: var(--border-2); color: var(--muted); }
-.collect-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 12px; color: var(--text); }
-.collect-table td { padding: 8px 0; border-top: 1px solid var(--border); vertical-align: top; }
-.collect-table .r { text-align: right; }
-.collect-table tfoot td { font-weight: 600; }
 .ap-note { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12px; }
 @media (max-width: 600px) {
   .area-account .panel-title { flex-wrap: wrap; height: auto; min-height: 38px; row-gap: 0; }

@@ -33,7 +33,7 @@ export const config = {
     // Public name and URL for link previews (keep in sync with frontend/src/brand.js).
     brand: process.env.BRAND || 'SpotTerminal',
     publicUrl: process.env.PUBLIC_URL || '', // empty: derived from the request's Host
-    // Polling of markets being viewed / only awaiting a payout (each poll is 1 RPC credit total).
+    // Polling of markets being viewed / only holding open orders (each poll is 1 RPC credit total).
     viewPollMs: Number(process.env.VIEW_POLL_MS) || 3_000,
-    watchPollMs: Number(process.env.WATCH_POLL_MS) || 15_000,
+    watchPollMs: Number(process.env.WATCH_POLL_MS) || 5_000,
 };

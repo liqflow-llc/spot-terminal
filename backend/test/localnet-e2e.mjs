@@ -17,7 +17,7 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-e2e-'));
 process.env.RPC_URL = process.env.RPC_URL || 'http://127.0.0.1:8899';
 process.env.WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8900';
 process.env.DATA_DIR = dataDir;
-process.env.WATCH_POLL_MS = process.env.WATCH_POLL_MS || '2000'; // keeper polling; production uses 15s
+process.env.WATCH_POLL_MS = process.env.WATCH_POLL_MS || '2000'; // keeper polling; production uses 5s
 
 const { Keypair, LAMPORTS_PER_SOL, PublicKey, Transaction, sendAndConfirmTransaction } = await import('@solana/web3.js');
 const spl = await import('@solana/spl-token');
@@ -94,6 +94,7 @@ const ledger = new Ledger(path.join(dataDir, 'ledger.json'));
 const service = new OrderService({ markets, store, keeperPubkey: keeper.publicKey, ledger });
 const keeperSvc = new Keeper({ markets, store, keypair: keeper, ledger });
 service.onPlaced = (id) => keeperSvc.track(id);
+service.keeper = keeperSvc;
 keeperSvc.start();
 const inferred = []; // trades the market poller inferred from snapshots
 markets.on('fills', (address, fills) => fills.forEach(f => inferred.push({ address, ...f })));

@@ -1,0 +1,8 @@
+.collect-all-wrap { display: inline-flex; cursor: not-allowed; }
+.collect-all:disabled { pointer-events: none; background: transparent; border-color: var(--border-2); color: var(--muted); }
+.settle-list { max-height: 36vh; overflow-y: auto; margin-bottom: 12px; }
+.settle-table { width: 100%; border-collapse: collapse; font-size: 13px; color: var(--text); }
+.settle-table td { padding: 8px 0; border-top: 1px solid var(--border); vertical-align: top; }
+.settle-table td + td { padding-left: 12px; }
+.settle-table .r { text-align: right; }
+.settle-table tfoot td { font-weight: 600; }

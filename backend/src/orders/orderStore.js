@@ -46,6 +46,7 @@ export class OrderStore {
         order.updatedAt = Date.now();
         this.orders.set(order.id, order);
         this.save();
+        this.onChange?.(order); // tells the wallet's open pages (server.js)
         return order;
     }
 

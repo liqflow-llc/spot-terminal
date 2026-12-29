@@ -4,6 +4,7 @@
 .account-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
 .account-card + .account-card { margin-top: 16px; }
 .account-card h2 { font-size: 15px; margin: 0; }
+.account-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; align-self: stretch; }
 .account-card p { margin: 0; }
 .account-card .small { font-size: 12px; }
 .account-row { display: flex; align-items: center; gap: 10px; color: var(--text-2); }

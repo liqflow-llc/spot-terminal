@@ -116,6 +116,7 @@ const ledger = new Ledger(path.join(dataDir, 'ledger.json'));
 const service = new OrderService({ markets, store, keeperPubkey: keeper.publicKey, ledger });
 const keeperSvc = new Keeper({ markets, store, keypair: keeper, ledger });
 service.onPlaced = (id) => keeperSvc.track(id);
+service.keeper = keeperSvc;
 keeperSvc.start();
 const wallet = maker.publicKey.toBase58();
 
@@ -397,7 +398,7 @@ await test('Collect all: a full fill, a partial fill and an expired order in two
     const [b0, q0] = [await baseBalance(), await quoteBalance()];
     const prepared = await service.prepareCollectAll({ wallet });
     assert.equal(prepared.transactions.length, 2);
-    const shown = Object.fromEntries(prepared.summary.markets.map(m => [m.market, [m.base.amount, m.quote.amount, m.expired]]));
+    const shown = Object.fromEntries(prepared.summary.markets.map(m => [m.market, [m.base.amount, m.quote.amount, m.orders.filter(o => o.status === 'expired').length]]));
     assert.deepEqual(shown, { [mBQ]: [0, 6, 0], [mBQ2]: [7, 8, 1] });
     const res = await submit(prepared);
     assert.equal(res.collected.length, 2);
@@ -436,12 +437,48 @@ await test('Collect all: an order filled all but a sliver is closed and all of i
     const [b0, q0] = [await baseBalance(), await quoteBalance()];
     const prepared = await service.prepareCollectAll({ wallet });
     const [m] = prepared.summary.markets;
-    assert.deepEqual([m.base.amount, m.quote.amount, m.leftovers, m.expired], [0.5, 1799.1, 1, 0]);
+    assert.deepEqual([m.base.amount, m.quote.amount, m.orders.map(o => [o.status, o.size])], [0.5, 1799.1, [['open', 0.5]]]);
     await submit(prepared);
     assert.equal(await baseBalance() - b0, 500_000n);
     assert.equal(await quoteBalance() - q0, 1_799_100_000n);
     assert.equal(store.get(order.id).status, 'cancelled');
     assert.equal(service.collectTargets(maker.publicKey).length, 0);
+});
+
+await test('A fill is not offered to collect until the order is known to have filled, and is then recorded as filled', async () => {
+    const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '2' });
+    const tradesBefore = ledger.entries.filter(e => e.trade).length;
+    keeperSvc.backfillSequence = async () => {}; // the RPC can't tell us the order's number yet
+    store.update(order.id, { sequenceNumber: null });
+    await takerBuys(mBQ, 4_000_000n);
+    await markets.refresh(mBQ);
+    assert.equal(service.collectTargets(maker.publicKey).length, 0, 'the money is there, but not offered');
+    await expectUserError(service.prepareCollectAll({ wallet }), /nothing to collect/);
+    await expectUserError(service.prepareWithdraw({ wallet, market: mBQ }), /still being confirmed/);
+    delete keeperSvc.backfillSequence;
+    await submit(await service.prepareWithdraw({ wallet, market: mBQ })); // looks it up by itself now
+    const done = store.get(order.id);
+    assert.deepEqual([done.status, done.filledAtoms, done.missingSince], ['claimed', '2000000', undefined]);
+    assert.equal(ledger.entries.filter(e => e.trade).length, tradesBefore + 1, 'the sale is in the tax records');
+});
+
+await test('Cancel all: every market in one approval, or only the one asked for; lists the orders; fills are collected too', async () => {
+    const place = (market, price) => placeOrder({ market, side: 'sell', price, size: '3' });
+    const [a, b, c] = [await place(mBQ, '30'), await place(mBQ2, '31'), await place(mBQ2, '32')];
+    const only = await service.prepareCancelAll({ wallet, market: mBQ2 });
+    assert.deepEqual(only.summary.markets.map(m => [m.market, m.orders.map(o => o.id).sort()]), [[mBQ2, [b.id, c.id].sort()]]);
+    service.abandon(only);
+    await takerBuys(mBQ, 30_000_000n); // one of the 3 on the first market sells
+    const [b0, q0] = [await baseBalance(), await quoteBalance()];
+    const all = await service.prepareCancelAll({ wallet });
+    assert.equal(all.transactions.length, 2);
+    assert.deepEqual(all.summary.markets.flatMap(m => m.orders).map(o => [o.price, o.size]).sort(), [[30, 2], [31, 3], [32, 3]]);
+    const res = await submit(all);
+    assert.equal(res.cancelled, 3);
+    assert.deepEqual([a, b, c].map(o => store.get(o.id).status), ['cancelled', 'cancelled', 'cancelled']);
+    assert.equal(await baseBalance() - b0, 8_000_000n);
+    assert.equal(await quoteBalance() - q0, 30_000_000n);
+    await expectUserError(service.prepareCancelAll({ wallet }), /No open orders/);
 });
 
 let lastOrder;
@@ -554,20 +591,23 @@ await test('UI: first order is one approval; too slow in the wallet → clear me
         assert.equal(await page.evaluate(() => window.__signCount), approvals + 1, 'one approval');
 
         log('UI: Collect all is greyed out until an order fills, then lists what it collects');
-        const collectBtn = () => page.evaluate(() => { const b = document.querySelector('.ap-collect-all'); return [b.disabled, b.parentElement.title]; });
+        const collectBtn = () => page.evaluate(() => { const b = document.querySelector('.collect-all'); return [b.disabled, b.parentElement.title]; });
         assert.deepEqual(await collectBtn(), [true, "There's nothing to collect"]);
         await takerBuys(mBQ, 90_000_000n);
-        await page.waitForFunction(() => !document.querySelector('.ap-collect-all').disabled, { timeout: 60_000 });
+        const filledAt = Date.now();
+        await page.waitForFunction(() => !document.querySelector('.collect-all').disabled, { timeout: 60_000 });
+        log(`the button lit up ${((Date.now() - filledAt) / 1000).toFixed(1)}s after the fill`);
+        assert.ok(Date.now() - filledAt < 8_000, 'noticed quickly');
         await clearToasts();
         const before = await page.evaluate(() => window.__signCount);
-        await clickText('.ap-collect-all', 'Collect all');
-        await page.waitForFunction(() => document.querySelector('.collect-table')?.textContent.includes('90'), { timeout: 30_000 });
+        await clickText('.collect-all', 'Collect all');
+        await page.waitForFunction(() => document.querySelector('.settle-table')?.textContent.includes('90'), { timeout: 30_000 });
         assert.equal(await page.evaluate(() => window.__signCount), before, 'nothing signed before the list is shown and confirmed');
         await sleep(10_000); // reading it costs nothing
         await clickText('.modal button', 'Collect to wallet');
         await toastSays('Collected to wallet', 60_000);
         assert.equal(await page.evaluate(() => window.__signCount), before + 1, 'one approval');
-        await page.waitForFunction(() => !document.querySelector('.modal') && document.querySelector('.ap-collect-all').disabled, { timeout: 30_000 });
+        await page.waitForFunction(() => !document.querySelector('.modal') && document.querySelector('.collect-all').disabled, { timeout: 30_000 });
 
         log('UI: creating a market, approved too slowly: the dialog says so, and Try again opens the market');
         const FRESH = await spl.createMint(connection, taker, taker.publicKey, null, 6);
