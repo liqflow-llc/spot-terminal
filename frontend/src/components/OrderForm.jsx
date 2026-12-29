@@ -50,7 +50,7 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
   const base = market?.base, quote = market?.quote;
   // A pair with no Manifest market: market orders only (Limit is greyed out under a notice).
   const noMarket = !!market?.noMarket;
-  const pDecimals = priceDecimals(market?.last ?? book?.bestBid);
+  const pDecimals = priceDecimals(market?.last ?? book?.bestBid ?? (reference?.address === market?.address ? reference?.price : null) ?? book?.bestAsk);
 
   useEffect(() => {
     priceTouched.current = false;

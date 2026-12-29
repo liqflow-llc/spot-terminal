@@ -41,8 +41,16 @@ export function createDatafeed(subscribeTrades) {
     async resolveSymbol(ticker, onResolve, onError) {
       const { address, amm } = parseTicker(ticker);
       try {
-        const m = await getJSON(`/api/markets/${address}`);
-        const decimals = priceDecimals(m.last ?? m.bestBid ?? m.bestAsk);
+        const [m, reference] = await Promise.all([
+          getJSON(`/api/markets/${address}`),
+          // The price axis's decimals come from a price: the all-DEX chart's own (a new market has
+          // none, and a thin one's lone order can be far off), if it answers in time.
+          amm ? Promise.race([
+            getJSON(`/api/markets/${address}/reference`).then(r => r.price).catch(() => null),
+            new Promise(r => setTimeout(() => r(null), SOURCE_WAIT_MS)),
+          ]) : null,
+        ]);
+        const decimals = priceDecimals(reference || (m.last ?? m.bestBid ?? m.bestAsk));
         let exchange = 'Manifest';
         if (amm) {
           // The pool only names the chart: don't hold the chart up on a slow lookup (GeckoTerminal is
