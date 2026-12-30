@@ -12,7 +12,7 @@
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
-import { insideBook } from './realChart.js';
+import { insideBook, withoutDust } from './realChart.js';
 import { RESOLUTIONS } from './tradeStore.js';
 import { log } from '../log.js';
 
@@ -33,6 +33,7 @@ const BOOK_KEEP_S = 7 * 86400;
 const MAX_BOOKS = 50;          // pairs whose book is noted, the last viewed
 const SAVE_MS = 60_000;
 
+const DECIMALS = { [SOL]: 9, EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: 6, Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 6 };
 const other = (pool, mint) => (pool.base === mint ? pool.quote : pool.quote === mint ? pool.base : null);
 const byVolume = (a, b) => b.volume - a.volume;
 const deepest = (pools) => pools.filter(p => p.liquidity > 0).sort((a, b) => b.liquidity - a.liquidity)[0];
@@ -56,7 +57,7 @@ export async function pickSources({ baseMint, quoteMint }, poolsFor) {
         if (stable) return { pool: p.address, currency: 'usd', direct: false };
         const mid = other(p, baseMint);
         const leg = (await poolsFor(quoteMint)).filter(q => other(q, quoteMint) === mid && q.volume >= MIN_POOL_USD).sort(byVolume)[0];
-        return leg ? { pool: p.address, currency: 'token', direct: false, leg: leg.address } : null;
+        return leg ? { pool: p.address, currency: 'token', direct: false, leg: leg.address, mid } : null;
     };
     const directVolume = direct.reduce((sum, p) => sum + p.volume, 0);
     const busiest = rest[0]?.volume >= MIN_POOL_USD && rest[0].volume > directVolume ? await via(rest[0]) : null;
@@ -73,12 +74,13 @@ export async function pickSources({ baseMint, quoteMint }, poolsFor) {
  * What to collect minute by minute for a pair that barely moves (realChart.js), or null if it has no
  * such pools. `kind` is 'lst' (staked SOLs, or one against SOL) or 'same' (two versions of one asset).
  */
-export async function pickCollected({ baseMint, quoteMint }, kind, poolsFor, baseUsd) {
+export async function pickCollected({ baseMint, quoteMint, baseDecimals, quoteDecimals }, kind, poolsFor, baseUsd) {
     if (!(baseUsd > 0)) return null;
     // DexScreener lists a token's 30 top pools: a pair's own may only be on the smaller token's list.
     const all = new Map([...await poolsFor(baseMint), ...await poolsFor(quoteMint)].map(p => [p.address, p]));
     const between = (a, b) => [...all.values()].filter(p => other(p, a) === b).sort(byVolume);
-    const series = (p, token) => ({ pool: p.address, token, id: `${p.address}|${token}` });
+    const decimals = { ...DECIMALS, [baseMint]: baseDecimals, [quoteMint]: quoteDecimals };
+    const series = (p, token) => ({ pool: p.address, token, id: `${p.address}|${token}`, scale: 10 ** (decimals[other(p, token)] - decimals[token]) });
     const own = between(baseMint, quoteMint);
     const active = own.filter(p => p.volume >= MIN_POOL_USD);
     const direct = (active.length ? active : own.slice(0, 1)).slice(0, 2).map(p => series(p, baseMint));
@@ -134,6 +136,19 @@ export function divideBars(base, quote) {
     return out;
 }
 
+/** Bars without the prices dust trades set. A bar opens at the one before's close. */
+export function cleanBars(bars, scale) {
+    const out = [];
+    for (const b of bars) {
+        const real = withoutDust(b.high, b.low, b.close, scale);
+        if (!real) continue;
+        const [high, low, close] = real;
+        const open = withoutDust(b.open, b.open, b.open, scale) ? b.open : out.at(-1)?.close ?? close;
+        out.push({ ...b, open, high: Math.max(high, open), low: Math.min(low, open), close });
+    }
+    return out;
+}
+
 export class RealPools {
     /**
      * @param poolsFor (mint) => pools (AmmChart.poolsFor)
@@ -176,10 +191,14 @@ export class RealPools {
     async sourceBars(s, src, resolution, before, minBase, seconds) {
         const raw = await this.ohlcv(src.pool, s.baseMint, src.currency, resolution, before);
         const full = raw.length >= FULL_PAGE;
-        // USD candles count volume in USD.
-        let bars = src.currency === 'usd' ? raw.map(b => ({ ...b, volume: b.close > 0 ? b.volume / b.close : 0 })) : raw;
-        bars = bars.filter(b => b.close > 0 && b.volume >= minBase);
-        if (src.leg) bars = divideBars(bars, await this.ohlcv(src.leg, s.quoteMint, 'token', resolution, before));
+        // GeckoTerminal counts volume in what the token is priced in: make it the token's.
+        let bars = raw.filter(b => b.close > 0).map(b => ({ ...b, volume: b.volume / b.close })).filter(b => b.volume >= minBase);
+        const against = src.leg ? DECIMALS[src.mid] : s.quoteDecimals;
+        if (src.currency === 'token') bars = cleanBars(bars, 10 ** (against - s.baseDecimals));
+        if (src.leg) {
+            const leg = await this.ohlcv(src.leg, s.quoteMint, 'token', resolution, before);
+            bars = divideBars(bars, cleanBars(leg, 10 ** (against - s.quoteDecimals)));
+        }
         if (!src.direct) bars = this.insideBooks(s, bars, seconds);
         return { bars, full };
     }

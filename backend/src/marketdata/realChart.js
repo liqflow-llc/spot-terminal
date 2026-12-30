@@ -53,6 +53,7 @@ const MAX_OPENED = 8;                 // such pairs, the last viewed
 const OPENED_FOR_MS = 3 * 86400_000;  // and how long they're kept up to date after that
 const LEG_MAX_AGE_S = 15 * 60;        // how old the quote token's last SOL trade may be
 const PAGE = 1000;
+const DUST_ATOMS = 5000;              // a trade of fewer atoms than this rounds to a price nobody could trade at
 const TICK_MS = 60_000;
 const REFRESH_VIEWED_MS = 10 * 60_000;
 const REFRESH_IDLE_MS = 3 * 3600_000; // often enough that one page covers the gap
@@ -65,16 +66,46 @@ const MAX_GAP_PAGES = 45;
 const HISTORY_PAGES_PER_TICK = 5;
 
 /**
+ * Whether a price was set by a dust trade: 200 atoms for 199 is 1.005025..., a ratio of two small whole
+ * numbers, which a trade of any size practically never is. `scale` turns the price into atoms per
+ * atom. Round prices (0.93, 1.3184) are left alone: those are limit orders'.
+ */
+export function isDustPrice(price, scale = 1) {
+    if (Math.abs(price * 1e5 - Math.round(price * 1e5)) < 1e-6) return false;
+    const ratio = price * scale;
+    // Continued fraction: if a small ratio is this close, it's one of the convergents.
+    let x = ratio, [n0, d0, n1, d1] = [1, 0, Math.floor(x), 1];
+    for (let i = 0; i < 20; i++) {
+        if (n1 > 0 && Math.abs(n1 / d1 / ratio - 1) < 1e-14) return true;
+        const rest = x - Math.floor(x);
+        if (rest < 1e-13) return false;
+        x = 1 / rest;
+        const a = Math.floor(x);
+        [n0, d0, n1, d1] = [n1, d1, a * n1 + n0, a * d1 + d0];
+        if (Math.min(n1, d1) > DUST_ATOMS) return false;
+    }
+    return false;
+}
+
+/** A candle's [high, low, close] without prices dust trades set, or null if there's nothing else. */
+export function withoutDust(high, low, close, scale) {
+    const real = [close, high, low].filter(p => !isDustPrice(p, scale));
+    return real.length ? [Math.max(...real), Math.min(...real), real[0]] : null;
+}
+
+/**
  * GeckoTerminal rows ([time, open, high, low, close, volume]) -> [[time, high, low, close, volume]],
- * without dust. A bar's open is the previous bar's close, which may be a dust trade's price, so a
+ * without dust. Its volume is in what the token is priced in; ours is in the token. A bar's open is the previous bar's close, which may be a dust trade's price, so a
  * high or low that only equals the open isn't a trade of this minute.
  */
-export function cleanMinutes(rows, minTokens) {
+export function cleanMinutes(rows, minTokens, scale = 1) {
     const out = [];
     for (const row of rows) {
-        const [t, o, h, l, c, v] = row.map(Number);
+        const [t, o, h, l, c, paid] = row.map(Number);
+        const v = paid / c;
         if (!(c > 0) || !(v >= minTokens)) continue;
-        out.push([t, h > o && h > c ? h : c, l < o && l < c ? l : c, c, v]);
+        const real = withoutDust(h > o && h > c ? h : c, l < o && l < c ? l : c, c, scale);
+        if (real) out.push([t, ...real, v]);
     }
     return out;
 }
@@ -138,6 +169,13 @@ export function toBars(minutes, seconds) {
 /** A pair's pools. One priced in the other token than PAIRS has it, or for another pair, is its own series. */
 const poolsOf = (pair) => [...pair.direct, pair.baseLeg, pair.quoteLeg].filter(Boolean);
 const idOf = (p) => p.id || p.pool;
+const NOTES = /^(book|manifest)\|/;    // series that aren't a pool's candles
+
+/** Before format 2, candles' volume was in what the token is priced in, and dust prices weren't taken out. (Both of a pair's tokens had 9 decimals.) */
+function toFormat2([t, high, low, close, volume]) {
+    const real = withoutDust(high, low, close, 1);
+    return real && [t, ...real, volume / close];
+}
 
 export class RealChart {
     /**
@@ -369,7 +407,7 @@ export class RealChart {
         for (const t of times) s.rows.delete(t);
         this.version++;
         this.unsaved = true;
-        this.merge(idOf(p), cleanMinutes(rows, minTokens));
+        this.merge(idOf(p), cleanMinutes(rows, minTokens, p.scale));
         return oldest;
     }
 
@@ -395,8 +433,9 @@ export class RealChart {
         // The notes are the newer of the two for what they hold.
         for (const file of [this.file, this.notesFile]) {
             try {
-                const { opened = [], ...saved } = JSON.parse(fs.readFileSync(file, 'utf8'));
+                const { opened = [], format, ...saved } = JSON.parse(fs.readFileSync(file, 'utf8'));
                 for (const [id, s] of Object.entries(saved)) {
+                    if (!format && !NOTES.test(id)) s.rows = s.rows.map(toFormat2).filter(Boolean);
                     this.series.set(id, { rows: new Map(s.rows.map(r => [r[0], r])), from: s.from ?? Infinity, to: s.to, complete: s.complete });
                 }
                 for (const [key, { viewed, ...pair }] of opened) {
@@ -428,11 +467,11 @@ export class RealChart {
     /** What only this server knows: the books, the Manifest trades and which pairs are collected. */
     saveNotes() {
         const opened = [...this.opened].map(([key, pair]) => [key, { ...pair, viewed: this.viewed.get(key) || 0 }]);
-        this.write(this.notesFile, (id) => /^(book|manifest)\|/.test(id), { opened });
+        this.write(this.notesFile, (id) => NOTES.test(id), { opened });
     }
 
     write(file, wanted, extra = {}) {
-        const out = { ...extra };
+        const out = { format: 2, ...extra };
         for (const [id, s] of this.series) if (wanted(id)) out[id] = { from: s.from, to: s.to, complete: s.complete, rows: [...s.rows.values()] };
         try {
             fs.mkdirSync(path.dirname(file), { recursive: true });
