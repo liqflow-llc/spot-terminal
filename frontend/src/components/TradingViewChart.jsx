@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { ammTicker, createDatafeed } from '../services/datafeed';
+import { createDatafeed, tickerFor } from '../services/datafeed';
 import { formatAmount, priceDecimals } from '../utils/format';
 import { isFilledCancel, isWaiting, leftOf, placedSize } from '../utils/orders';
 import { createOrderBoxes } from './chartOrderBoxes';
@@ -67,7 +67,7 @@ const SHOW_TRADES_KEY = 'spot.chartTrades'; // 'off': no arrows for the wallet's
 const savedShowTrades = () => { try { return localStorage.getItem(SHOW_TRADES_KEY) !== 'off'; } catch { return true; } };
 const LINE_STATUSES = new Set(['open', 'expired', 'placing', 'replacing']);
 
-export default function TradingViewChart({ address, ammOnly = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
+export default function TradingViewChart({ address, ammOnly = false, realChart = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
   const containerRef = useRef(null);
   const widgetRef = useRef(null);
   const readyRef = useRef(false);
@@ -76,11 +76,11 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
   const shownRef = useRef(null);      // the market the chart was last told to show
   const [error, setError] = useState(null);
   // Which chart: the pair's price across every Solana DEX (the default), or the Manifest book's own
-  // trades. Only the visitor's click changes it, never the market's data. A pair with no Manifest
+  // trades, or (markets with `realChart`) what the pair really traded at by any route. Only the visitor's click changes it, never the market's data. A pair with no Manifest
   // market (ammOnly) has only the all-DEX chart.
   const [chosenSource, setSource] = useState('amm');
-  const source = ammOnly ? 'amm' : chosenSource;
-  const ticker = source === 'amm' ? ammTicker(address) : address;
+  const source = ammOnly || (chosenSource === 'real' && !realChart) ? 'amm' : chosenSource;
+  const ticker = tickerFor(address, source);
   const ammOnlyRef = useRef(ammOnly);
   ammOnlyRef.current = ammOnly;
   const toggleRef = useRef(null);
@@ -189,11 +189,13 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
       return;
     }
     btn.style.cursor = 'pointer';
-    btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.');
+    btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.'
+      + (realChart ? ' Real trades: what this pair really traded at: its own pools and Manifest, plus the price through SOL (how most buyers arrive). No USD prices, no dust trades.' : ''));
     btn.innerHTML = `<span data-source="manifest" style="${source === 'manifest' ? on : off}">Manifest</span>`
       + '<span style="opacity:.5;padding:0 6px">|</span>'
-      + `<span data-source="amm" style="${source === 'amm' ? on : off}">All DEXs</span>`;
-  }, [source, ammOnly, ready]);
+      + `<span data-source="amm" style="${source === 'amm' ? on : off}">All DEXs</span>`
+      + (realChart ? `<span style="opacity:.5;padding:0 6px">|</span><span data-source="real" style="${source === 'real' ? on : off}">Real trades</span>` : '');
+  }, [source, ammOnly, realChart, ready]);
 
   // The switch for the arrows that mark the wallet's past trades; there once it has any here.
   const hasTrades = (orders || []).some(o => o.market === address && isFilled(o));
@@ -355,7 +357,7 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
     <div className="tv-wrap">
       {error ? (
         <Suspense fallback={<div className="tv-error"><span className="spinner" /></div>}>
-          <LightweightChart address={address} ammOnly={ammOnly} onTrade={onTrade} orders={orders} />
+          <LightweightChart address={address} ammOnly={ammOnly} realChart={realChart} onTrade={onTrade} orders={orders} />
         </Suspense>
       ) : <div ref={containerRef} className="tv-container" />}
     </div>

@@ -106,7 +106,10 @@ As of October 4, 2026:
   - `venues/manifest/instructions.js` core-program instructions and exact price/claim math
   - `venues/archer/archer.js` Archer market list (one filtered program-accounts call every few
     hours) and books from Archer's public WebSocket, subscribed only while a pair is viewed
-  - `marketdata/` trades, 1m candles (GeckoTerminal backfill), aggregated books, all-DEX chart
+  - `marketdata/` trades, 1m candles (GeckoTerminal backfill), aggregated books, all-DEX chart,
+    real-trades chart (JupSOL/JitoSOL: direct trades plus the price through SOL, which is
+    held inside the pair's Manifest bid and ask; collected from
+    GeckoTerminal into `data/real-chart.json`)
   - `orders/` order service (prepare/verify/submit/cancel, Jupiter swaps), order store, keeper,
     ledger (what moved into / out of SpotTerminal and every fill, per wallet)
   - `history/chainHistory.js` a wallet's history from its own transactions on-chain: Manifest
@@ -203,6 +206,8 @@ and localnet-e2e reconciles the tax ledger against what SpotTerminal holds on ch
 
 ```bash
 cd backend && node test/tax-exports.test.mjs
+cd backend && node test/real-chart.test.mjs   # the real-trades chart: dust, the price through SOL, collecting history
+cd backend && node test/gecko-queue.test.mjs  # the shared price-data queue: charts first, background work never starved
 cd backend && node test/near-claim.test.mjs   # when the keeper counts an order as filled, and older orders' payouts
 ```
 

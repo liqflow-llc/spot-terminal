@@ -1,22 +1,27 @@
-// TradingView Advanced Charts datafeed backed by our API. Two charts per market:
+// TradingView Advanced Charts datafeed backed by our API. Up to three charts per market:
 //  - "<address>": the Manifest book's own trades (what limit orders fill against). History from
 //    /api/markets/:address/candles, live bars extended from the market's trade stream.
 //  - "<address>~amm": the pair's price across every Solana DEX (Jupiter's chart data; GeckoTerminal's
 //    most active pool as a fallback), from /api/markets/:address/amm-candles, live-ticked from
 //    Jupiter's market price.
+//  - "<address>~real": what the pair really traded at, directly or through SOL (backend
+//    marketdata/realChart.js; only markets with `realChart`), from /real-candles, live-ticked from
+//    the middle of Jupiter's buy and sell quotes (/real-price).
 import { getJSON } from './api';
 import { priceDecimals } from '../utils/format';
 
 const RESOLUTION_MS = { 1: 60e3, 5: 300e3, 15: 900e3, 60: 3600e3, 240: 14400e3, '1D': 86400e3 };
 const AMM = '~amm';
+const REAL = '~real';
 const AMM_TICK_MS = 15_000;
 const SOURCE_WAIT_MS = 3000;
 const DEX_NAMES = { orca: 'Orca', raydium: 'Raydium', 'raydium-clmm': 'Raydium CLMM', 'raydium-cp': 'Raydium CPMM', meteora: 'Meteora', 'meteora-dlmm': 'Meteora DLMM', pumpswap: 'PumpSwap', phoenix: 'Phoenix', lifinity: 'Lifinity' };
 const dexName = (id) => DEX_NAMES[id] || (id ? id.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : '');
 
-/** "<address>" or "<address>~amm" -> { address, amm } */
-export const parseTicker = (ticker) => ({ address: ticker.replace(AMM, ''), amm: ticker.endsWith(AMM) });
-export const ammTicker = (address) => `${address}${AMM}`;
+/** "<address>", "<address>~amm" or "<address>~real" -> { address, amm, real } */
+export const parseTicker = (ticker) => ({ address: ticker.replace(/~(amm|real)$/, ''), amm: ticker.endsWith(AMM), real: ticker.endsWith(REAL) });
+/** The ticker of a market's chart: source is 'manifest', 'amm' or 'real'. */
+export const tickerFor = (address, source) => `${address}${source === 'amm' ? AMM : source === 'real' ? REAL : ''}`;
 const SUPPORTED = Object.keys(RESOLUTION_MS);
 
 /** @param subscribeTrades (address, fn) => unsubscribe */
@@ -39,19 +44,19 @@ export function createDatafeed(subscribeTrades) {
     },
 
     async resolveSymbol(ticker, onResolve, onError) {
-      const { address, amm } = parseTicker(ticker);
+      const { address, amm, real } = parseTicker(ticker);
       try {
         const [m, reference] = await Promise.all([
           getJSON(`/api/markets/${address}`),
-          // The price axis's decimals come from a price: the all-DEX chart's own (a new market has
+          // The price axis's decimals come from a price: the all-DEX and real-trades charts' own (a new market has
           // none, and a thin one's lone order can be far off), if it answers in time.
-          amm ? Promise.race([
-            getJSON(`/api/markets/${address}/reference`).then(r => r.price).catch(() => null),
+          amm || real ? Promise.race([
+            getJSON(`/api/markets/${address}/${real ? 'real-price' : 'reference'}`).then(r => r.price).catch(() => null),
             new Promise(r => setTimeout(() => r(null), SOURCE_WAIT_MS)),
           ]) : null,
         ]);
         const decimals = priceDecimals(reference || (m.last ?? m.bestBid ?? m.bestAsk));
-        let exchange = 'Manifest';
+        let exchange = real ? 'Real trades · direct and through SOL' : 'Manifest';
         if (amm) {
           // The pool only names the chart: don't hold the chart up on a slow lookup (GeckoTerminal is
           // rate limited, and TradingView gives up on a symbol that takes too long to resolve).
@@ -92,9 +97,9 @@ export function createDatafeed(subscribeTrades) {
     async getBars(symbolInfo, resolution, periodParams, onResult, onError) {
       const { from, to, firstDataRequest, countBack } = periodParams;
       try {
-        const { address, amm } = parseTicker(symbolInfo.ticker);
-        // countBack (all-DEX chart): a quiet pool's last candles may be weeks before `from`.
-        const { bars } = await getJSON(`/api/markets/${address}/${amm ? `amm-candles?countBack=${countBack || 0}&` : 'candles?'}resolution=${resolution}&from=${from}&to=${to}`);
+        const { address, amm, real } = parseTicker(symbolInfo.ticker);
+        // countBack (all-DEX and real-trades charts): a quiet pool's last candles may be weeks before `from`.
+        const { bars } = await getJSON(`/api/markets/${address}/${amm || real ? `${real ? 'real' : 'amm'}-candles?countBack=${countBack || 0}&` : 'candles?'}resolution=${resolution}&from=${from}&to=${to}`);
         if (firstDataRequest && bars.length) lastBars.set(`${symbolInfo.ticker}|${resolution}`, { ...bars.at(-1) });
         onResult(bars, { noData: bars.length === 0 });
       } catch (err) {
@@ -105,10 +110,11 @@ export function createDatafeed(subscribeTrades) {
     subscribeBars(symbolInfo, resolution, onTick, listenerGuid) {
       const key = `${symbolInfo.ticker}|${resolution}`;
       const span = RESOLUTION_MS[resolution];
-      const { address, amm } = parseTicker(symbolInfo.ticker);
-      if (amm) {
-        // No trade stream for other venues: move the live bar with Jupiter's market price.
-        const tick = () => getJSON(`/api/markets/${address}/reference`).then(({ price }) => {
+      const { address, amm, real } = parseTicker(symbolInfo.ticker);
+      if (amm || real) {
+        // No trade stream for other venues: move the live bar with Jupiter's market price, or for
+        // real trades with what Jupiter would buy and sell at now.
+        const tick = () => getJSON(`/api/markets/${address}/${real ? 'real-price' : 'reference'}`).then(({ price }) => {
           if (!(price > 0)) return;
           const time = Math.floor(Date.now() / span) * span;
           const last = lastBars.get(key);

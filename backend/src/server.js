@@ -18,6 +18,7 @@ import { TAX_APPS, buildRows, exportCsv } from './tax/exports.js';
 import { aggregateBook, ordersAt } from './marketdata/aggregate.js';
 import { GeckoStats } from './marketdata/geckoStats.js';
 import { AmmChart } from './marketdata/ammChart.js';
+import { RealChart } from './marketdata/realChart.js';
 import { errorDetail, log, short, takeProblemCounts } from './log.js';
 import { takeRpcStats } from './rpcStats.js';
 import { startLogRotation } from './logRotate.js';
@@ -119,6 +120,32 @@ async function fetchSwapMid(s, quoteUsd) {
 }
 
 const ammChart = new AmmChart({ summary: resolveMarket });
+/** The best Manifest bid and ask for a pair, across its markets, with at least `minTokens` offered up to that price. */
+function pairBookTop(baseMint, quoteMint, minTokens) {
+    const bids = [], asks = [];
+    for (const m of markets.marketsForPair(baseMint, quoteMint)) {
+        const levels = markets.levels(m.address);
+        if (!levels) continue;
+        const flip = ([price, size]) => [1 / price, price * size];
+        bids.push(...(m.baseMint === baseMint ? levels.bids : levels.asks.map(flip)));
+        asks.push(...(m.baseMint === baseMint ? levels.asks : levels.bids.map(flip)));
+    }
+    const top = (side) => {
+        let size = 0;
+        for (const [price, amount] of side) if ((size += amount) >= minTokens) return price;
+        return null;
+    };
+    return { bid: top(bids.sort((a, b) => b[0] - a[0])), ask: top(asks.sort((a, b) => a[0] - b[0])) };
+}
+const realChart = new RealChart({
+    summary: resolveMarket,
+    manifestMinutes: (baseMint, quoteMint) => markets.marketsForPair(baseMint, quoteMint)
+        .filter(m => m.baseMint === baseMint)
+        .flatMap(m => [...(trades.candles.get(m.address) || [])].map(([t, [, h, l, c, v]]) => [t, h, l, c, v])),
+    book: pairBookTop,
+    jupiter: (path) => registry.jupFetch(path),
+});
+realChart.start();
 const ledger = new Ledger(); // what moved into / out of SpotTerminal, for the tax exports
 const orders = new OrderService({
     markets, store: orderStore, keeperPubkey: keeperKeypair.publicKey, referencePrice, ledger, resolveMarket,
@@ -275,6 +302,7 @@ function marketView(s, { withHiLo = false } = {}) {
         venue: s.venue,
         symbol: `${base.symbol}/${quote.symbol}`,
         category: marketCategory(base, quote, s.baseMint),
+        realChart: RealChart.supports(s.baseMint, s.quoteMint), // has the "Real trades" chart
         base: { mint: s.baseMint, symbol: base.symbol, name: base.name, icon: base.icon, decimals: s.baseDecimals, verified: base.verified, usdPrice: base.usdPrice, mcap: base.mcap },
         quote: { mint: s.quoteMint, symbol: quote.symbol, name: quote.name, icon: quote.icon, decimals: s.quoteDecimals, verified: quote.verified, usdPrice: quote.usdPrice },
         bestBid: s.bestBid,
@@ -553,6 +581,26 @@ app.get('/api/markets/:address/amm-candles', rateLimit('candles', 60, 60_000), a
         log.warn('amm-chart', 'candles_failed', { market: short(req.params.address), msg: err.message });
         res.status(502).json({ error: 'Market data provider unavailable, try again shortly.' });
     }
+});
+
+// The "Real trades" chart (marketdata/realChart.js): direct trades plus the price through SOL.
+app.get('/api/markets/:address/real-candles', rateLimit('candles', 60, 60_000), async (req, res) => {
+    if (!await requireMarketOrPair(req, res)) return;
+    const { resolution, from, to } = req.query;
+    const countBack = Math.min(1000, Math.max(0, Number(req.query.countBack) || 0));
+    try {
+        const bars = await realChart.bars(req.params.address, resolution, Number(from), Number(to), countBack);
+        if (!bars) return res.status(404).json({ error: 'This pair has no real-trades chart.' });
+        res.json({ bars });
+    } catch (err) {
+        log.warn('real-chart', 'candles_failed', { market: short(req.params.address), msg: err.message });
+        res.status(502).json({ error: 'Market data provider unavailable, try again shortly.' });
+    }
+});
+app.get('/api/markets/:address/real-price', rateLimit('reference', 60, 60_000), async (req, res) => {
+    if (!await requireMarketOrPair(req, res)) return;
+    res.set('Cache-Control', 'no-cache');
+    res.json({ price: await realChart.livePrice(req.params.address).catch(() => null), at: Date.now() });
 });
 
 // The Manifest orders behind one order-book row (price range [lo, hi]), with their traders'
@@ -1318,17 +1366,31 @@ function findableMarkets(limit) {
         .map(({ v }) => v);
 }
 
+// The findable markets that traded in the last 24 hours (at least LISTED_VOLUME_USD).
+function sitemapMarkets(views) {
+    return views.filter(v => (v.volume24hUsd ?? 0) >= LISTED_VOLUME_USD);
+}
+
+// The day the /terms and /privacy text (rendered below) last changed: update it with them.
+const LEGAL_LASTMOD = '2026-12-29';
+
 // The home page, the legal pages, and the canonical markets worth finding.
 app.get('/sitemap.xml', (req, res) => {
     const origin = siteOrigin(req);
     const today = new Date().toISOString().slice(0, 10);
-    const tradable = findableMarkets(500);
-    const url = (loc, priority, freq) => `  <url><loc>${escapeHtml(origin + loc)}</loc><lastmod>${today}</lastmod><changefreq>${freq}</changefreq><priority>${priority}</priority></url>`;
+    // Only markets that traded in the last 24h. Listing every pair with a resting
+    // book (up to 500) put ~350 idle, near-identical pages in the sitemap; Bing
+    // indexed 136 of 503, about the number that had traded (Dec 30 2026). An idle
+    // market keeps its page and its links, it just is not offered as a page to index.
+    const tradable = sitemapMarkets(findableMarkets(500));
+    const url = (loc, priority, freq, lastmod) => `  <url><loc>${escapeHtml(origin + loc)}</loc><lastmod>${lastmod}</lastmod><changefreq>${freq}</changefreq><priority>${priority}</priority></url>`;
+    // <lastmod> only where it is true: a market that traded today changed today;
+    // the legal pages change when this file does.
     const body = [
-        url('/', '1.0', 'daily'),
-        ...tradable.map((v, i) => url(`/trade/${v.address}`, i < 50 ? '0.8' : '0.5', 'hourly')),
-        url('/terms', '0.2', 'yearly'),
-        url('/privacy', '0.2', 'yearly'),
+        url('/', '1.0', 'daily', today),
+        ...tradable.map((v, i) => url(`/trade/${v.address}`, i < 50 ? '0.8' : '0.5', 'hourly', today)),
+        url('/terms', '0.2', 'yearly', LEGAL_LASTMOD),
+        url('/privacy', '0.2', 'yearly', LEGAL_LASTMOD),
     ];
     res.type('application/xml').set('Cache-Control', 'public, max-age=3600')
         .send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${body.join('\n')}\n</urlset>\n`);
