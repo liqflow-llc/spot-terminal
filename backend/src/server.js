@@ -18,6 +18,7 @@ import { TAX_APPS, buildRows, exportCsv } from './tax/exports.js';
 import { aggregateBook, ordersAt } from './marketdata/aggregate.js';
 import { GeckoStats } from './marketdata/geckoStats.js';
 import { AmmChart } from './marketdata/ammChart.js';
+import { RealChart } from './marketdata/realChart.js';
 import { errorDetail, log, short, takeProblemCounts } from './log.js';
 import { takeRpcStats } from './rpcStats.js';
 import { startLogRotation } from './logRotate.js';
@@ -119,6 +120,14 @@ async function fetchSwapMid(s, quoteUsd) {
 }
 
 const ammChart = new AmmChart({ summary: resolveMarket });
+const realChart = new RealChart({
+    summary: resolveMarket,
+    manifestMinutes: (baseMint, quoteMint) => markets.marketsForPair(baseMint, quoteMint)
+        .filter(m => m.baseMint === baseMint)
+        .flatMap(m => [...(trades.candles.get(m.address) || [])].map(([t, [, h, l, c, v]]) => [t, h, l, c, v])),
+    jupiter: (path) => registry.jupFetch(path),
+});
+realChart.start();
 const ledger = new Ledger(); // what moved into / out of SpotTerminal, for the tax exports
 const orders = new OrderService({
     markets, store: orderStore, keeperPubkey: keeperKeypair.publicKey, referencePrice, ledger, resolveMarket,
@@ -275,6 +284,7 @@ function marketView(s, { withHiLo = false } = {}) {
         venue: s.venue,
         symbol: `${base.symbol}/${quote.symbol}`,
         category: marketCategory(base, quote, s.baseMint),
+        realChart: RealChart.supports(s.baseMint, s.quoteMint), // has the "Real trades" chart
         base: { mint: s.baseMint, symbol: base.symbol, name: base.name, icon: base.icon, decimals: s.baseDecimals, verified: base.verified, usdPrice: base.usdPrice, mcap: base.mcap },
         quote: { mint: s.quoteMint, symbol: quote.symbol, name: quote.name, icon: quote.icon, decimals: s.quoteDecimals, verified: quote.verified, usdPrice: quote.usdPrice },
         bestBid: s.bestBid,
@@ -553,6 +563,26 @@ app.get('/api/markets/:address/amm-candles', rateLimit('candles', 60, 60_000), a
         log.warn('amm-chart', 'candles_failed', { market: short(req.params.address), msg: err.message });
         res.status(502).json({ error: 'Market data provider unavailable, try again shortly.' });
     }
+});
+
+// The "Real trades" chart (marketdata/realChart.js): direct trades plus the price through SOL.
+app.get('/api/markets/:address/real-candles', rateLimit('candles', 60, 60_000), async (req, res) => {
+    if (!await requireMarketOrPair(req, res)) return;
+    const { resolution, from, to } = req.query;
+    const countBack = Math.min(1000, Math.max(0, Number(req.query.countBack) || 0));
+    try {
+        const bars = await realChart.bars(req.params.address, resolution, Number(from), Number(to), countBack);
+        if (!bars) return res.status(404).json({ error: 'This pair has no real-trades chart.' });
+        res.json({ bars });
+    } catch (err) {
+        log.warn('real-chart', 'candles_failed', { market: short(req.params.address), msg: err.message });
+        res.status(502).json({ error: 'Market data provider unavailable, try again shortly.' });
+    }
+});
+app.get('/api/markets/:address/real-price', rateLimit('reference', 60, 60_000), async (req, res) => {
+    if (!await requireMarketOrPair(req, res)) return;
+    res.set('Cache-Control', 'no-cache');
+    res.json({ price: await realChart.livePrice(req.params.address).catch(() => null), at: Date.now() });
 });
 
 // The Manifest orders behind one order-book row (price range [lo, hi]), with their traders'

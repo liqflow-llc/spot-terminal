@@ -1,0 +1,84 @@
+// Unit test for the real-trades chart: dust, stale opens, the price through SOL, bars, and
+// collecting history without gaps or endless requests.
+//   cd backend && node test/real-chart.test.mjs
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import assert from 'assert/strict';
+
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-real-'));
+process.env.RPC_URL = process.env.RPC_URL || 'http://127.0.0.1:8899';
+const { RealChart, cleanMinutes, combineMinutes, toBars } = await import('../src/marketdata/realChart.js');
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}: ${a} != ${b}`);
+
+// ---------- dust and stale opens ----------
+assert.deepEqual(cleanMinutes([[60, 1, 1, 0.9, 0.9, 0.001]], 0.8), [], 'dust is dropped');
+// The open (0.92) is the last bar's dust price: neither it nor the low that equals it is a trade.
+assert.deepEqual(cleanMinutes([[60, 0.92, 0.93, 0.92, 0.93, 5]], 0.8), [[60, 0.93, 0.93, 0.93, 5]]);
+assert.deepEqual(cleanMinutes([[60, 0.93, 0.935, 0.91, 0.93, 5]], 0.8), [[60, 0.935, 0.91, 0.93, 5]], 'real wicks stay');
+
+// ---------- the price through SOL ----------
+const leg = (t, price, v = 10) => [t, price, price, price, v];
+let m = combineMinutes({ baseLeg: [leg(600, 1.2276)], quoteLeg: [leg(540, 1.32), leg(660, 1.5)] });
+near(m.get(600).close, 1.2276 / 1.32, 'uses the last quote-token trade before it, never a later one');
+m = combineMinutes({ baseLeg: [leg(6000, 1.2276)], quoteLeg: [leg(540, 1.32)] });
+assert.equal(m.size, 0, 'a quote-token price too old to compare gives no point');
+// A direct trade above the implied price is the minute's high; the close leans to the bigger trade.
+m = combineMinutes({ direct: [[600, 0.931, 0.931, 0.931, 30]], baseLeg: [leg(600, 1.2276, 10)], quoteLeg: [leg(600, 1.32)] });
+near(m.get(600).high, 0.931, 'high');
+near(m.get(600).low, 0.93, 'low');
+near(m.get(600).close, 0.93075, 'close');
+near(m.get(600).volume, 40, 'volume');
+
+// ---------- bars ----------
+const bars = toBars(new Map([[3660, { high: 3, low: 2, close: 2.5, volume: 1 }], [3600, { high: 2, low: 1, close: 1.5, volume: 1 }], [7200, { high: 9, low: 9, close: 9, volume: 1 }]]), 3600);
+assert.deepEqual(bars, [
+    { time: 3600_000, open: 1.5, high: 3, low: 1, close: 2.5, volume: 2 },
+    { time: 7200_000, open: 9, high: 9, low: 9, close: 9, volume: 1 },
+]);
+
+// ---------- collecting ----------
+const BASE = 'jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v', QUOTE = 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn';
+const now = Math.floor(Date.now() / 60000) * 60;
+const start = now - 5 * 86400; // every pool began trading 5 days ago, once every 2 minutes
+let calls = 0;
+const fetchPage = async (url) => {
+    calls++;
+    const before = Number(/before_timestamp=(\d+)/.exec(url)[1]);
+    const list = [];
+    for (let t = Math.min(now, Math.floor((before - 1) / 120) * 120); t >= start && list.length < 1000; t -= 120) list.push([t, 1, 1, 1, 1, 5]);
+    return { data: { attributes: { ohlcv_list: list } } };
+};
+const summary = async (id) => (id === 'other' ? { baseMint: QUOTE, quoteMint: BASE } : { baseMint: BASE, quoteMint: QUOTE, baseDecimals: 9, quoteDecimals: 9 });
+const file = path.join(process.env.DATA_DIR, 'real.json');
+const make = (extra = {}) => new RealChart({ summary, fetchPage, file, jupiter: async () => { throw new Error('down'); }, ...extra });
+const chart = make();
+for (let i = 0; i < 10; i++) await chart.tick();
+const done = calls;
+assert.ok(done <= 4 * 6, `history stops at the pools' beginning (${done} calls)`);
+const daily = await chart.bars('m', '1D', start - 86400, now + 60);
+assert.ok(daily.length >= 5, 'five days of history');
+await chart.tick();
+assert.equal(calls, done, 'nothing left to fetch until the next refresh');
+
+// A restart after 3 days away: the gap is filled, not just its newest page.
+const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+for (const s of Object.values(saved)) { s.to = now - 3 * 86400; s.rows = s.rows.filter(r => r[0] <= s.to); }
+fs.writeFileSync(file, JSON.stringify(saved));
+const again = make();
+await again.tick();
+const hourly = await again.bars('m', '60', now - 4 * 86400, now + 60);
+assert.ok(hourly.length >= 95, `no hours missing (${hourly.length})`);
+
+// Our own Manifest trades count as direct trades.
+const own = make({ manifestMinutes: () => [[now, 1.01, 1.01, 1.01, 0.1]] });
+near((await own.bars('m', '1', now, now + 60)).at(-1).high, 1.01, 'a Manifest fill sets the high');
+assert.equal(await own.bars('other', '60', 0, now), null, 'other pairs have no such chart');
+assert.equal(RealChart.supports(BASE, QUOTE), true);
+assert.equal(RealChart.supports(QUOTE, BASE), false);
+assert.equal(await own.livePrice('m'), null, 'no live price when Jupiter is down');
+const quoting = make({ jupiter: async (p) => (p.includes(`inputMint=${QUOTE}`) ? { inAmount: '10000000000', outAmount: '10750000000' } : { inAmount: '10750000000', outAmount: '9998000000' }) });
+near(await quoting.livePrice('m'), Math.sqrt((10 / 10.75) * (9.998 / 10.75)), 'the middle of buying and selling');
+
+console.log('real chart: ok');
+process.exit(0);

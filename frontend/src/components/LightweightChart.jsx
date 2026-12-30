@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { CandlestickSeries, HistogramSeries, createChart } from 'lightweight-charts';
-import { ammTicker, createDatafeed } from '../services/datafeed';
+import { createDatafeed, tickerFor } from '../services/datafeed';
 import { formatAmount } from '../utils/format';
 import { isWaiting, leftOf } from '../utils/orders';
 import { useTheme } from '../theme';
 
 // The chart for installs without TradingView's licensed Advanced Charts bundle (it can't be in the
-// repo): the same data and Manifest / All DEXs switch, drawn with TradingView's open-source
+// repo): the same data and Manifest / All DEXs / Real trades switch, drawn with TradingView's open-source
 // Lightweight Charts. No drawing tools or indicators; open orders show as price lines.
 const INTERVALS = [['1', '1m'], ['5', '5m'], ['15', '15m'], ['60', '1h'], ['240', '4h'], ['1D', '1D']];
 const SPAN_S = { 1: 60, 5: 300, 15: 900, 60: 3600, 240: 14400, '1D': 86400 };
@@ -28,7 +28,7 @@ const look = (theme) => {
 const toCandle = (b) => ({ time: Math.floor(b.time / 1000), open: b.open, high: b.high, low: b.low, close: b.close });
 const toVolume = (b) => ({ time: Math.floor(b.time / 1000), value: b.volume || 0, color: b.close >= b.open ? `${UP}66` : `${DOWN}66` });
 
-export default function LightweightChart({ address, ammOnly = false, onTrade, orders = [] }) {
+export default function LightweightChart({ address, ammOnly = false, realChart = false, onTrade, orders = [] }) {
   const boxRef = useRef(null);
   const chartRef = useRef(null);
   const candlesRef = useRef(null);
@@ -42,8 +42,8 @@ export default function LightweightChart({ address, ammOnly = false, onTrade, or
   const [status, setStatus] = useState('loading'); // loading | ready | empty | error
   const [label, setLabel] = useState('');
 
-  const source = ammOnly ? 'amm' : chosen;
-  const ticker = source === 'amm' ? ammTicker(address) : address;
+  const source = ammOnly || (chosen === 'real' && !realChart) ? 'amm' : chosen;
+  const ticker = tickerFor(address, source);
 
   useEffect(() => {
     const chart = createChart(boxRef.current, { autoSize: true, ...look(theme) });
@@ -127,10 +127,11 @@ export default function LightweightChart({ address, ammOnly = false, onTrade, or
           <>
             <button type="button" className={`lw-btn ${source === 'manifest' ? 'active' : ''}`} onClick={() => setChosen('manifest')} title="Trades on the order book your limit orders rest on">Manifest</button>
             <button type="button" className={`lw-btn ${source === 'amm' ? 'active' : ''}`} onClick={() => setChosen('amm')} title="The price of this pair across every Solana DEX (Jupiter)">All DEXs</button>
+            {realChart && <button type="button" className={`lw-btn ${source === 'real' ? 'active' : ''}`} onClick={() => setChosen('real')} title="What this pair really traded at: its own pools and Manifest, plus the price through SOL (how most buyers arrive). No USD prices, no dust trades.">Real trades</button>}
           </>
         )}
         {/* The source's detail ("every Solana pool (Jupiter)"); the Manifest button already says Manifest. */}
-        {label && label !== 'Manifest' && <span className="lw-label muted">{label.replace(/^All DEXs · /, '')}</span>}
+        {label && label !== 'Manifest' && <span className="lw-label muted">{label.replace(/^(All DEXs|Real trades) · /, '')}</span>}
       </div>
       <div ref={boxRef} className="lw-chart" />
       {status !== 'ready' && (

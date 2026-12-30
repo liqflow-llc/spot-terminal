@@ -79,6 +79,7 @@ export default function TradePage() {
             <TradingViewChart
               address={address}
               ammOnly={noMarket}
+              realChart={Boolean(market?.realChart)}
               onTrade={onTrade}
               orders={account?.orders}
               onCancelOrder={(order) => setOrderAction({ type: 'cancel', order, at: Date.now() })}
