@@ -67,7 +67,7 @@ const SHOW_TRADES_KEY = 'spot.chartTrades'; // 'off': no arrows for the wallet's
 const savedShowTrades = () => { try { return localStorage.getItem(SHOW_TRADES_KEY) !== 'off'; } catch { return true; } };
 const LINE_STATUSES = new Set(['open', 'expired', 'placing', 'replacing']);
 
-export default function TradingViewChart({ address, market, ammOnly = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
+export default function TradingViewChart({ address, ammOnly = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
   const containerRef = useRef(null);
   const widgetRef = useRef(null);
   const readyRef = useRef(false);
@@ -75,15 +75,11 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   const addressRef = useRef(address); // the market we should show
   const shownRef = useRef(null);      // the market the chart was last told to show
   const [error, setError] = useState(null);
-  // Which chart: SpotTerminal's own book (the default: what limit orders fill against), or the most
-  // active pool for the pair anywhere on Solana. A Manifest market with no last price (no trades
-  // yet and a one-sided book) has an empty chart, so it starts on the all-DEX one until the
-  // visitor picks. A pair with no Manifest market (ammOnly) has only the all-DEX chart.
-  const [chosenSource, setSource] = useState(null);
-  const noPrice = market?.address === address && market.last == null;
-  const source = ammOnly ? 'amm' : chosenSource || (noPrice ? 'amm' : 'manifest');
-  const sourceRef = useRef(source);
-  sourceRef.current = source;
+  // Which chart: the pair's price across every Solana DEX (the default), or the Manifest book's own
+  // trades. Only the visitor's click changes it, never the market's data. A pair with no Manifest
+  // market (ammOnly) has only the all-DEX chart.
+  const [chosenSource, setSource] = useState('amm');
+  const source = ammOnly ? 'amm' : chosenSource;
   const ticker = source === 'amm' ? ammTicker(address) : address;
   const ammOnlyRef = useRef(ammOnly);
   ammOnlyRef.current = ammOnly;
@@ -101,14 +97,11 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   onTradeRef.current = onTrade;
   addressRef.current = ticker; // the symbol the chart should show
 
-  // Create the widget once, when it's known which chart to open (so a market that opens on the
-  // all-DEX chart doesn't load its empty Manifest one first); market changes are applied with
-  // setSymbol below.
-  const sourceKnown = ammOnly || market?.address === address;
+  // Create the widget once; market changes are applied with setSymbol below.
   const startedRef = useRef(false);
   const generationRef = useRef(0); // bumped on unmount: a library load still in flight then gives up
   useEffect(() => {
-    if (!sourceKnown || startedRef.current) return;
+    if (startedRef.current) return;
     startedRef.current = true;
     const generation = ++generationRef.current;
     const gone = () => generationRef.current !== generation;
@@ -137,7 +130,8 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
         const btn = widget.createButton({ align: 'left' });
         btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.');
         btn.style.cursor = 'pointer';
-        btn.addEventListener('click', () => { if (!ammOnlyRef.current) setSource(sourceRef.current === 'amm' ? 'manifest' : 'amm'); });
+        // Each name picks its own chart; clicking the one that's on, or between them, changes nothing.
+        btn.addEventListener('click', (e) => { const picked = e.target.closest?.('[data-source]')?.dataset.source; if (picked && !ammOnlyRef.current) setSource(picked); });
         toggleRef.current = btn;
         const trades = widget.createButton({ align: 'left' });
         trades.style.cursor = 'pointer';
@@ -153,7 +147,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       });
     }).catch(err => !gone() && setError(err.message));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceKnown]);
+  }, []);
   useEffect(() => () => {
     generationRef.current++;
     startedRef.current = false;
@@ -196,9 +190,9 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     }
     btn.style.cursor = 'pointer';
     btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.');
-    btn.innerHTML = `<span style="${source === 'manifest' ? on : off}">Manifest</span>`
+    btn.innerHTML = `<span data-source="manifest" style="${source === 'manifest' ? on : off}">Manifest</span>`
       + '<span style="opacity:.5;padding:0 6px">|</span>'
-      + `<span style="${source === 'amm' ? on : off}">All DEXs</span>`;
+      + `<span data-source="amm" style="${source === 'amm' ? on : off}">All DEXs</span>`;
   }, [source, ammOnly, ready]);
 
   // The switch for the arrows that mark the wallet's past trades; there once it has any here.
@@ -361,7 +355,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
     <div className="tv-wrap">
       {error ? (
         <Suspense fallback={<div className="tv-error"><span className="spinner" /></div>}>
-          <LightweightChart address={address} market={market} ammOnly={ammOnly} onTrade={onTrade} orders={orders} />
+          <LightweightChart address={address} ammOnly={ammOnly} onTrade={onTrade} orders={orders} />
         </Suspense>
       ) : <div ref={containerRef} className="tv-container" />}
     </div>

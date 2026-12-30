@@ -28,7 +28,7 @@ const look = (theme) => {
 const toCandle = (b) => ({ time: Math.floor(b.time / 1000), open: b.open, high: b.high, low: b.low, close: b.close });
 const toVolume = (b) => ({ time: Math.floor(b.time / 1000), value: b.volume || 0, color: b.close >= b.open ? `${UP}66` : `${DOWN}66` });
 
-export default function LightweightChart({ address, market, ammOnly = false, onTrade, orders = [] }) {
+export default function LightweightChart({ address, ammOnly = false, onTrade, orders = [] }) {
   const boxRef = useRef(null);
   const chartRef = useRef(null);
   const candlesRef = useRef(null);
@@ -38,17 +38,12 @@ export default function LightweightChart({ address, market, ammOnly = false, onT
   onTradeRef.current = onTrade;
   const { theme } = useTheme();
   const [resolution, setResolution] = useState('60');
-  const [chosen, setChosen] = useState(null);
-  const [emptyManifest, setEmptyManifest] = useState(null); // market whose Manifest chart came back empty
+  const [chosen, setChosen] = useState('amm'); // as on the full chart: only a click changes it
   const [status, setStatus] = useState('loading'); // loading | ready | empty | error
   const [label, setLabel] = useState('');
 
-  // As on the full chart: a market with no price of its own opens on All DEXs. So does one whose
-  // Manifest chart is empty (a fresh install has no trade history yet), unless the visitor picked.
-  const noPrice = market?.address === address && market.last == null;
-  const source = ammOnly ? 'amm' : chosen || (noPrice || emptyManifest === address ? 'amm' : 'manifest');
+  const source = ammOnly ? 'amm' : chosen;
   const ticker = source === 'amm' ? ammTicker(address) : address;
-  const sourceKnown = ammOnly || market?.address === address;
 
   useEffect(() => {
     const chart = createChart(boxRef.current, { autoSize: true, ...look(theme) });
@@ -69,7 +64,6 @@ export default function LightweightChart({ address, market, ammOnly = false, onT
   useEffect(() => { chartRef.current?.applyOptions(look(theme)); }, [theme]);
 
   useEffect(() => {
-    if (!sourceKnown) return undefined;
     let live = true;
     const guid = `lw-${ticker}-${resolution}`;
     const feed = createDatafeed((_address, fn) => onTradeRef.current(fn));
@@ -86,7 +80,6 @@ export default function LightweightChart({ address, market, ammOnly = false, onT
         volumeRef.current.setData(bars.map(toVolume));
         chartRef.current?.timeScale().fitContent();
         setStatus(bars.length ? 'ready' : 'empty');
-        if (!bars.length && source === 'manifest') setEmptyManifest(address);
         feed.subscribeBars(info, resolution, (bar) => {
           if (!live) return;
           try {
@@ -101,7 +94,7 @@ export default function LightweightChart({ address, market, ammOnly = false, onT
       feed.unsubscribeBars(guid);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ticker, resolution, sourceKnown]);
+  }, [ticker, resolution]);
 
   // The wallet's open orders on this market as price lines.
   useEffect(() => {

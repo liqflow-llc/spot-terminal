@@ -78,7 +78,6 @@ export default function TradePage() {
             <ErrorBoundary name="chart">
             <TradingViewChart
               address={address}
-              market={market}
               ammOnly={noMarket}
               onTrade={onTrade}
               orders={account?.orders}
