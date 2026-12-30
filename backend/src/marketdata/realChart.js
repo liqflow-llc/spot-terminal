@@ -9,6 +9,9 @@
 //   - trades in the pair's own pools, and on its Manifest markets;
 //   - the price implied by the two SOL legs: the base token's SOL pool divided by the quote token's.
 //     Below it, SOL -> quote -> your order is the cheapest way to buy the base token.
+// The implied price is worked out, not traded, so it stays inside the pair's Manifest book: while an
+// order offers the base token at a price, nobody coming through SOL has to pay more than that. (A trade in
+// another pool above that order did happen, and is shown.)
 // No USD price is involved. Dust is dropped: a trade of a fraction of a cent rounds to a price
 // nobody could trade size at, and produced every false spike seen in the implied price.
 //
@@ -49,6 +52,7 @@ const REFRESH_VIEWED_MS = 10 * 60_000;
 const REFRESH_IDLE_MS = 3 * 3600_000; // often enough that one page covers the gap
 const VIEWED_FOR_MS = 3600_000;
 const LIVE_TTL_MS = 15_000;
+const BOOK_MS = 5_000;                // how often the pair's best Manifest prices are noted
 const MAX_GAP_PAGES = 45;
 const HISTORY_PAGES_PER_TICK = 5;
 
@@ -69,9 +73,11 @@ export function cleanMinutes(rows, minTokens) {
 
 /**
  * One series of what the pair traded at: Map(minute -> { high, low, close, volume }).
- * Every argument is an array of [time, high, low, close, volume], any order.
+ * Trades are arrays of [time, high, low, close, volume], any order. `book` is [time, bid, ask]: the
+ * worst best prices the pair's Manifest book had all through that minute (null: none all minute).
  */
-export function combineMinutes({ direct = [], baseLeg = [], quoteLeg = [] }) {
+export function combineMinutes({ direct = [], baseLeg = [], quoteLeg = [], book = [] }) {
+    const books = new Map(book.map(([t, bid, ask]) => [t, { bid, ask }]));
     const minutes = new Map();
     const add = (t, high, low, close, volume) => {
         const m = minutes.get(t);
@@ -90,10 +96,17 @@ export function combineMinutes({ direct = [], baseLeg = [], quoteLeg = [] }) {
     for (const [t, , , c, v] of [...baseLeg].sort((a, b) => a[0] - b[0])) {
         while (i + 1 < quotes.length && quotes[i + 1][0] <= t) i++;
         if (i < 0 || t - quotes[i][0] > LEG_MAX_AGE_S) continue;
-        const price = c / quotes[i][3];
+        const price = insideBook(c / quotes[i][3], books.get(t));
         add(t, price, price, price, v);
     }
     return minutes;
+}
+
+/** No higher than the best ask, no lower than the best bid (either may be null). */
+export function insideBook(price, { bid = null, ask = null } = {}) {
+    if (ask !== null && price > ask) return ask;
+    if (bid !== null && price < bid) return bid;
+    return price;
 }
 
 /** Bars ({ time: ms, open, high, low, close, volume }) of `seconds`, oldest first. */
@@ -118,11 +131,13 @@ export class RealChart {
     /**
      * @param summary async (market) => { baseMint, quoteMint, ... } | null
      * @param manifestMinutes (baseMint, quoteMint) => [[time, high, low, close, volume]] our own record of the pair's Manifest trades
+     * @param book (baseMint, quoteMint, minTokens) => { bid, ask } the pair's best Manifest prices for at least that size, or nulls
      * @param jupiter (path) => Promise<json> a call to Jupiter's API
      */
-    constructor({ summary, manifestMinutes = () => [], jupiter, fetchPage = geckoFetch, file = FILE }) {
+    constructor({ summary, manifestMinutes = () => [], book = () => ({ bid: null, ask: null }), jupiter, fetchPage = geckoFetch, file = FILE }) {
         this.summary = summary;
         this.manifestMinutes = manifestMinutes;
+        this.book = book;
         this.jupiter = jupiter;
         this.fetchPage = fetchPage;
         this.file = file;
@@ -144,6 +159,7 @@ export class RealChart {
         const run = () => this.tick().catch(err => log.warn('real-chart', 'refresh_failed', { msg: err.message }));
         run();
         setInterval(run, TICK_MS).unref();
+        setInterval(() => { for (const [key, pair] of Object.entries(PAIRS)) this.recordBook(key, pair); }, BOOK_MS).unref();
     }
 
     async pairOf(market) {
@@ -173,6 +189,7 @@ export class RealChart {
             direct: [...pair.direct.flatMap(p => rows(p.pool)), ...rows(`manifest|${key}`)],
             baseLeg: rows(pair.baseLeg.pool),
             quoteLeg: rows(pair.quoteLeg.pool),
+            book: rows(`book|${key}`),
         });
         this.built.set(key, { version: this.version, minutes });
         return minutes;
@@ -182,6 +199,21 @@ export class RealChart {
     recordManifest(key) {
         const [baseMint, quoteMint] = key.split('|');
         this.merge(`manifest|${key}`, this.manifestMinutes(baseMint, quoteMint));
+    }
+
+    /**
+     * Note the pair's best Manifest prices for this minute. An order counts only if it was there all
+     * minute, so one that fills or is cancelled stops holding the price at once.
+     */
+    recordBook(key, pair, now = Date.now()) {
+        const [baseMint, quoteMint] = key.split('|');
+        const { bid, ask } = this.book(baseMint, quoteMint, pair.minTokens);
+        const t = Math.floor(now / 60000) * 60;
+        const id = `book|${key}`;
+        const had = this.series.get(id)?.rows.get(t);
+        this.merge(id, [had
+            ? [t, had[1] === null || bid === null ? null : Math.min(had[1], bid), had[2] === null || ask === null ? null : Math.max(had[2], ask)]
+            : [t, bid, ask]]);
     }
 
     /** The middle of what `quoteTokens` buys and what that sells for, any route. Null if unavailable. */
@@ -197,8 +229,13 @@ export class RealChart {
             try {
                 const buy = await quote(s.quoteMint, s.baseMint, BigInt(Math.round(pair.quoteTokens * 10 ** s.quoteDecimals)));
                 const sell = await quote(s.baseMint, s.quoteMint, buy.outAmount);
-                const mid = Math.sqrt((Number(buy.inAmount) / Number(buy.outAmount)) * (Number(sell.outAmount) / Number(sell.inAmount)))
-                    * 10 ** (s.baseDecimals - s.quoteDecimals);
+                const scale = 10 ** (s.baseDecimals - s.quoteDecimals);
+                // Jupiter re-checks a small market only every half hour, so its quote can miss the
+                // Manifest book for a while. The book's prices are there to take either way.
+                const top = this.book(s.baseMint, s.quoteMint, pair.minTokens);
+                const buyAt = insideBook((Number(buy.inAmount) / Number(buy.outAmount)) * scale, top);
+                const sellAt = insideBook((Number(sell.outAmount) / Number(sell.inAmount)) * scale, top);
+                const mid = Math.sqrt(buyAt * sellAt);
                 return mid > 0 ? mid : null;
             } catch {
                 return null;

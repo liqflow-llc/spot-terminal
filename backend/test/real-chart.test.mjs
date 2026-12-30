@@ -8,7 +8,7 @@ import assert from 'assert/strict';
 
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'spot-real-'));
 process.env.RPC_URL = process.env.RPC_URL || 'http://127.0.0.1:8899';
-const { RealChart, cleanMinutes, combineMinutes, toBars } = await import('../src/marketdata/realChart.js');
+const { RealChart, insideBook, cleanMinutes, combineMinutes, toBars } = await import('../src/marketdata/realChart.js');
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}: ${a} != ${b}`);
 
 // ---------- dust and stale opens ----------
@@ -29,6 +29,15 @@ near(m.get(600).high, 0.931, 'high');
 near(m.get(600).low, 0.93, 'low');
 near(m.get(600).close, 0.93075, 'close');
 near(m.get(600).volume, 40, 'volume');
+
+// ---------- the price through SOL stays inside the Manifest book ----------
+const high = { baseLeg: [leg(600, 1.32 * 0.935)], quoteLeg: [leg(600, 1.32)] };
+near(combineMinutes(high).get(600).high, 0.935, 'no order: the price as it is');
+near(combineMinutes({ ...high, book: [[600, null, 0.931]] }).get(600).high, 0.931, 'never above an ask that was there all minute');
+near(combineMinutes({ ...high, book: [[600, null, null]] }).get(600).high, 0.935, 'an ask that went away holds nothing');
+near(combineMinutes({ ...high, book: [[600, 0.94, null]] }).get(600).low, 0.94, 'never below a bid');
+near(combineMinutes({ ...high, direct: [[600, 0.933, 0.933, 0.933, 5]], book: [[600, null, 0.931]] }).get(600).high, 0.933, 'a trade in another pool did happen');
+assert.equal(insideBook(0.93, { bid: null, ask: 0.931 }), 0.93);
 
 // ---------- bars ----------
 const bars = toBars(new Map([[3660, { high: 3, low: 2, close: 2.5, volume: 1 }], [3600, { high: 2, low: 1, close: 1.5, volume: 1 }], [7200, { high: 9, low: 9, close: 9, volume: 1 }]]), 3600);
@@ -79,6 +88,25 @@ assert.equal(RealChart.supports(QUOTE, BASE), false);
 assert.equal(await own.livePrice('m'), null, 'no live price when Jupiter is down');
 const quoting = make({ jupiter: async (p) => (p.includes(`inputMint=${QUOTE}`) ? { inAmount: '10000000000', outAmount: '10750000000' } : { inAmount: '10750000000', outAmount: '9998000000' }) });
 near(await quoting.livePrice('m'), Math.sqrt((10 / 10.75) * (9.998 / 10.75)), 'the middle of buying and selling');
+
+// Jupiter quoting past an ask on the book: the live price never passes it.
+const past = make({ book: () => ({ bid: null, ask: 0.929 }), jupiter: async (p) => (p.includes(`inputMint=${QUOTE}`) ? { inAmount: '10000000000', outAmount: '10750000000' } : { inAmount: '10750000000', outAmount: '9998000000' }) });
+near(await past.livePrice('m'), 0.929, 'live price held at the ask');
+
+// An order there all minute holds the price; once it's gone, that minute isn't held.
+let ask = 0.931;
+const booked = make({ book: () => ({ bid: null, ask }) });
+const [key, pair] = [`${BASE}|${QUOTE}`, { minTokens: 0.8 }];
+const row = (t) => booked.series.get(`book|${key}`).rows.get(t);
+booked.recordBook(key, pair, now * 1000);
+ask = 0.932;
+booked.recordBook(key, pair, now * 1000 + 5000);
+assert.deepEqual(row(now), [now, null, 0.932], 'a moved order: the higher of its prices');
+ask = null;
+booked.recordBook(key, pair, now * 1000 + 10000);
+ask = 0.931;
+booked.recordBook(key, pair, now * 1000 + 15000);
+assert.deepEqual(row(now), [now, null, null], 'gone for part of the minute');
 
 console.log('real chart: ok');
 process.exit(0);

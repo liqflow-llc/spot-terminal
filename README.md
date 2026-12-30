@@ -107,7 +107,8 @@ As of October 4, 2026:
   - `venues/archer/archer.js` Archer market list (one filtered program-accounts call every few
     hours) and books from Archer's public WebSocket, subscribed only while a pair is viewed
   - `marketdata/` trades, 1m candles (GeckoTerminal backfill), aggregated books, all-DEX chart,
-    real-trades chart (JupSOL/JitoSOL: direct trades plus the price through SOL, collected from
+    real-trades chart (JupSOL/JitoSOL: direct trades plus the price through SOL, which is
+    held inside the pair's Manifest bid and ask; collected from
     GeckoTerminal into `data/real-chart.json`)
   - `orders/` order service (prepare/verify/submit/cancel, Jupiter swaps), order store, keeper,
     ledger (what moved into / out of SpotTerminal and every fill, per wallet)

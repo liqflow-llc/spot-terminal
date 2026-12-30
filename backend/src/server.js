@@ -120,11 +120,29 @@ async function fetchSwapMid(s, quoteUsd) {
 }
 
 const ammChart = new AmmChart({ summary: resolveMarket });
+/** The best Manifest bid and ask for a pair, across its markets, with at least `minTokens` offered up to that price. */
+function pairBookTop(baseMint, quoteMint, minTokens) {
+    const bids = [], asks = [];
+    for (const m of markets.marketsForPair(baseMint, quoteMint)) {
+        const levels = markets.levels(m.address);
+        if (!levels) continue;
+        const flip = ([price, size]) => [1 / price, price * size];
+        bids.push(...(m.baseMint === baseMint ? levels.bids : levels.asks.map(flip)));
+        asks.push(...(m.baseMint === baseMint ? levels.asks : levels.bids.map(flip)));
+    }
+    const top = (side) => {
+        let size = 0;
+        for (const [price, amount] of side) if ((size += amount) >= minTokens) return price;
+        return null;
+    };
+    return { bid: top(bids.sort((a, b) => b[0] - a[0])), ask: top(asks.sort((a, b) => a[0] - b[0])) };
+}
 const realChart = new RealChart({
     summary: resolveMarket,
     manifestMinutes: (baseMint, quoteMint) => markets.marketsForPair(baseMint, quoteMint)
         .filter(m => m.baseMint === baseMint)
         .flatMap(m => [...(trades.candles.get(m.address) || [])].map(([t, [, h, l, c, v]]) => [t, h, l, c, v])),
+    book: pairBookTop,
     jupiter: (path) => registry.jupFetch(path),
 });
 realChart.start();
