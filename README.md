@@ -2,9 +2,24 @@
 
 **[spotterminal.com](https://spotterminal.com)** · operated by LiqFlow LLC
 
-A CEX-style trading frontend for Solana spot order books. Manifest is the primary venue; the
+An open-source, CEX-style trading terminal for Solana spot. Manifest is the primary venue; the
 book view aggregates every Manifest market for a pair (including inverted listings) and shows
 Archer's depth alongside it.
+
+![SpotTerminal: the SOL/USDC order book, the real-trades chart and the order form](backend/scripts/og-screenshot.jpg)
+
+- **0% trading fees.** SpotTerminal adds none and Manifest charges none, so limit orders only cost
+  Solana's network fee. Market orders go through Jupiter: the pools' own fees are in the price.
+- **No account, no custody.** Connect a wallet; only its signature moves your funds.
+- **A market for any token.** If a pair has no order book, create one from the app.
+- **Three charts per pair:** *Manifest* (its order book only), *All DEXs* (Jupiter's price, the default)
+  and *Real trades* (what the pair really traded at, without dust). Your chart, interval, indicators,
+  timezone and scale are kept in the browser.
+- **Orders on the chart and in the book.** With Advanced Charts, drag an order's line to move it, or
+  cancel or collect it from there.
+- **Every market at once:** open orders, *Collect all* and *Cancel all* cover all your markets.
+- **Your history:** your own trades per market, orders placed through any Manifest app, and CSV
+  exports for five tax apps, read from the chain.
 
 ## Venues
 
@@ -49,9 +64,9 @@ blockhash itself after the review (Ledger's two-step signing); nothing else in i
   placing any order on that market.
 - **Partial fills** can be withdrawn while the order keeps resting. An order filled all but a sliver
   nobody will take offers Collect, which cancels the rest and moves everything to the wallet.
-- **Collect all** (Open orders) does that for every market at once: it lists what will arrive, with a tick box per market, then sends
-  one transaction per market under a single approval. Expired orders and slivers are closed; orders still
-  trading are left alone. A fill is only offered once the order is known to have filled, by the same check
+- **Collect all** (Open orders) does that for every market at once: it lists what will arrive, with a
+  tick box per market, then sends one transaction per market under a single approval. Expired orders
+  and slivers are closed; orders still trading are left alone. A fill is only offered once the order is known to have filled, by the same check
   that records it (`orders/keeper.js`), so what's collected and what's in the history can't disagree.
 - **Cancel all** works the same way, for every market or only the open one.
 - **Cancelling** also collects what's waiting in that market. **Editing** only moves the order: what it had
@@ -85,8 +100,11 @@ Bugs in Manifest's SDK this has to route around:
 
 ## Open risks
 
-As of October 4, 2026:
+As of December 30, 2026:
 
+- **Transactions expire in about 33 seconds** (150 blocks, at 0.22 s a block), which is short for a
+  hardware wallet. The app asks again when an approval comes too late (above), but can't make one
+  transaction last longer.
 - **Proceeds wait for their owner.** A filled order's proceeds stay in the market until the user
   withdraws them, so users have to come back (or turn notifications on).
 - **Keeper needs SOL** (~0.00001 per claim) while orders placed with a claim are still open. If it runs
@@ -112,7 +130,8 @@ As of October 4, 2026:
   - `marketdata/` trades and 1m candles (saved; GeckoTerminal backfill), aggregated books, all-DEX chart,
     real-trades chart (direct trades plus the price through SOL or USDC, which is held inside
     the pair's Manifest bid and ask: `realPools.js` from the busiest pools when opened,
-    `realChart.js` minute by minute for pairs that barely move)
+    `realChart.js` minute by minute for pairs that barely move), and `matchFills.js`, which gives
+    your own fills the time and transaction of the market's trades
   - `orders/` order service (prepare/verify/submit/cancel, Jupiter swaps), order store, keeper,
     ledger (what moved into / out of SpotTerminal and every fill, per wallet)
   - `history/chainHistory.js` a wallet's history from its own transactions on-chain: Manifest
@@ -121,6 +140,7 @@ As of October 4, 2026:
   - `tax/exports.js` CSV exports for Koinly, CoinTracker, CoinLedger, Awaken and CoinTracking
   - `test/localnet-e2e.mjs` end-to-end tests against the real Manifest program on a local validator
   - `test/tx-e2e.mjs` transaction failure modes (slow/rejected/changed approvals, stale state)
+  - `scripts/make-og-image.mjs` the link-preview image
 - `frontend/` React + Vite; charts by TradingView Advanced Charts when its licensed bundle is
   installed, Lightweight Charts otherwise
 - `deploy/` example nginx config
@@ -180,7 +200,8 @@ Run exactly one instance: two keepers would submit the same payouts.
 
 Running it under your own name? Change `frontend/src/brand.js` (name and domain), the title and
 analytics domain in `frontend/index.html`, and who operates it in
-`frontend/src/legal/legalMeta.js`. The Terms and Privacy pages describe spotterminal.com's
+`frontend/src/legal/legalMeta.js`. Then make your own link-preview image with
+`backend/scripts/make-og-image.mjs`. The Terms and Privacy pages describe spotterminal.com's
 operator (LiqFlow LLC): rewrite them for yours.
 
 ## Tests
