@@ -1460,7 +1460,7 @@ function sitemapMarkets(views) {
 }
 
 // The day the /terms and /privacy text (rendered below) last changed: update it with them.
-const LEGAL_LASTMOD = '2026-12-29';
+const LEGAL_LASTMOD = '2026-12-30';
 
 // The home page, the legal pages, and the canonical markets worth finding.
 app.get('/sitemap.xml', (req, res) => {
@@ -1527,6 +1527,13 @@ function formatNumber(n) {
 // embedded __SPOT_INITIAL__ payload and renders the same visible MarketAbout article below
 // the trading workspace so Googlebot sees distinct, non-hidden per-token content before and
 // after JavaScript execution.
+//
+// The empty trading page comes first, with the classes and so the size of the real one
+// (TradePage.jsx): the article is then already where the app puts it. Without it, the text started at
+// the top and was pushed a screen down as the app loaded, and a refresh lost the scroll position.
+const PAGE_SHELL = '<div class="trade-workspace page-shell" aria-hidden="true"><div class="topbar"></div><div class="market-header"></div><div class="mobile-tabs"></div>'
+    + '<div class="trade-grid show-chart">' + ['book', 'chart', 'form', 'trades', 'account'].map(a => `<div class="panel area-${a}"></div>`).join('') + '</div></div>';
+const withShell = (article) => `<div class="app trade-page">${PAGE_SHELL}${article}</div>`;
 const usdCompact = (n) => n == null ? null
     : n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(2)}M`
     : n >= 1e3 ? `$${(n / 1e3).toFixed(1)}K` : `$${n.toFixed(0)}`;
@@ -1573,7 +1580,7 @@ function seoPayload(req) {
                 baseName: r.base.name || r.base.symbol,
             })),
         };
-        return { body, initial };
+        return { body: withShell(body), initial };
     }
     if (req.path === '/') {
         const top = findableMarkets(60);
@@ -1590,7 +1597,7 @@ function seoPayload(req) {
                 })),
             },
         };
-        return { body, initial };
+        return { body: withShell(body), initial };
     }
     if (req.path === '/terms') {
         const brand = escapeHtml(config.brand);
@@ -1616,7 +1623,7 @@ function seoPayload(req) {
             + `<h2>What is collected</h2>`
             + `<p>When you connect a wallet, your public Solana wallet address is used to show balances and orders and to prepare transactions for you to sign. When you place, cancel, or settle an order, the server stores the order details, the transactions involved, and the fill history used for your tax reports. For orders placed before 29 December 2026 it also keeps their signed payout transaction and payout account references. Optional push notifications store your browser push endpoint until you turn notifications off. Standard web server access logs are kept for 14 days, and cookieless aggregate visit counts are collected via Cloudflare Web Analytics and Plausible Analytics.</p>`
             + `<h2>Your rights and security</h2>`
-            + `<p>Private keys and seed phrases never reach ${brand}. Browser localStorage is used only for wallet reconnection, starred markets, theme, quote filter, and TradingView chart preferences. For privacy requests or deletion of off-chain wallet records once open orders are closed, email <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
+            + `<p>Private keys and seed phrases never reach ${brand}. Browser localStorage is used only for wallet reconnection, starred markets, theme, quote filter, and chart preferences. For privacy requests or deletion of off-chain wallet records once open orders are closed, email <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
             + `<p><a href="/terms">Terms of Service</a> · <a href="/">All Solana order books</a></p>`
             + `</article>`;
         return { body, initial: null };

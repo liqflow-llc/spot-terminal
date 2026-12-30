@@ -49,7 +49,8 @@ function DefaultMarket() {
       .then(r => setTarget(r.markets[0]?.address || ''))
       .catch(() => setTarget(''));
   }, []);
-  if (target === null) return <div className="boot"><span className="spinner" /> Loading markets…</div>;
+  // As tall as the trading page that follows, so nothing moves when it opens.
+  if (target === null) return <div className="app"><div className="trade-workspace"><div className="boot"><span className="spinner" /> Loading markets…</div></div></div>;
   if (!target) return <HomeFallback />;
   return <Navigate to={`/trade/${target}`} replace />;
 }
