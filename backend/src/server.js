@@ -1366,17 +1366,31 @@ function findableMarkets(limit) {
         .map(({ v }) => v);
 }
 
+// The findable markets that traded in the last 24 hours (at least LISTED_VOLUME_USD).
+function sitemapMarkets(views) {
+    return views.filter(v => (v.volume24hUsd ?? 0) >= LISTED_VOLUME_USD);
+}
+
+// The day the /terms and /privacy text (rendered below) last changed: update it with them.
+const LEGAL_LASTMOD = '2026-12-29';
+
 // The home page, the legal pages, and the canonical markets worth finding.
 app.get('/sitemap.xml', (req, res) => {
     const origin = siteOrigin(req);
     const today = new Date().toISOString().slice(0, 10);
-    const tradable = findableMarkets(500);
-    const url = (loc, priority, freq) => `  <url><loc>${escapeHtml(origin + loc)}</loc><lastmod>${today}</lastmod><changefreq>${freq}</changefreq><priority>${priority}</priority></url>`;
+    // Only markets that traded in the last 24h. Listing every pair with a resting
+    // book (up to 500) put ~350 idle, near-identical pages in the sitemap; Bing
+    // indexed 136 of 503, about the number that had traded (Dec 30 2026). An idle
+    // market keeps its page and its links, it just is not offered as a page to index.
+    const tradable = sitemapMarkets(findableMarkets(500));
+    const url = (loc, priority, freq, lastmod) => `  <url><loc>${escapeHtml(origin + loc)}</loc><lastmod>${lastmod}</lastmod><changefreq>${freq}</changefreq><priority>${priority}</priority></url>`;
+    // <lastmod> only where it is true: a market that traded today changed today;
+    // the legal pages change when this file does.
     const body = [
-        url('/', '1.0', 'daily'),
-        ...tradable.map((v, i) => url(`/trade/${v.address}`, i < 50 ? '0.8' : '0.5', 'hourly')),
-        url('/terms', '0.2', 'yearly'),
-        url('/privacy', '0.2', 'yearly'),
+        url('/', '1.0', 'daily', today),
+        ...tradable.map((v, i) => url(`/trade/${v.address}`, i < 50 ? '0.8' : '0.5', 'hourly', today)),
+        url('/terms', '0.2', 'yearly', LEGAL_LASTMOD),
+        url('/privacy', '0.2', 'yearly', LEGAL_LASTMOD),
     ];
     res.type('application/xml').set('Cache-Control', 'public, max-age=3600')
         .send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${body.join('\n')}\n</urlset>\n`);
@@ -1501,7 +1515,7 @@ function seoPayload(req) {
             + `<p>When a limit order fills, its proceeds wait in your balance on Manifest until you withdraw them to your wallet; only your own signature can move them. ${brand} charges zero trading fees; you pay Solana network fees and rent.</p>`
             + `<h2>Risks, warranties, and liability</h2>`
             + `<p>Digital asset trading carries substantial risk of loss and tokens are not vetted. The Service is provided as is with no warranty, liability is limited to US$100 to the fullest extent permitted by law, and these Terms are governed by the laws of Florida, USA. Contact: <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
-            + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
+            + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, <a href="https://playshardfall.com">ShardFall</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
             + `<p><a href="/privacy">Privacy Policy</a> · <a href="/">All Solana order books</a></p>`
             + `</article>`;
         return { body, initial: null };
