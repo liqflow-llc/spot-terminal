@@ -700,7 +700,16 @@ app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
     const chainOrders = chainOnlyOrders(walletPk, out.orders);
     out.orders.push(...chainOrders);
     // In how many markets Collect all would find something (0: nothing to collect).
-    out.collectable = orders.collectTargets(walletPk, { seats: seatMarkets(walletPk), orders: chainOrders }).length;
+    const targets = orders.collectTargets(walletPk, { seats: seatMarkets(walletPk), orders: chainOrders });
+    out.collectable = targets.length;
+    // What can be collected without touching any order, by market: [{ symbol, amount }].
+    out.waiting = {};
+    for (const { market, free } of targets) {
+        const m = markets.summary(market);
+        const tokens = [[free.base, m.baseMint, m.baseDecimals], [free.quote, m.quoteMint, m.quoteDecimals]].filter(([atoms]) => atoms > 0n)
+            .map(([atoms, mint, decimals]) => ({ symbol: registry.display(mint).symbol, amount: Number(atoms) / 10 ** decimals }));
+        if (tokens.length) out.waiting[market] = tokens;
+    }
     res.set('Cache-Control', 'no-cache');
     res.json(out);
 });

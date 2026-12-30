@@ -73,6 +73,11 @@ export class OrderStore {
         return [...this.orders.values()].filter(o => o.status === 'unclaimed');
     }
 
+    /** Orders replaced by an edit whose fills still wait in the market. */
+    leftWaiting() {
+        return [...this.orders.values()].filter(o => o.leftWaiting);
+    }
+
     removeNonce(address) {
         this.nonces.delete(address);
         this.save();
@@ -120,7 +125,7 @@ export function waitingProceeds(store, wallet, marketAddress, market, excludeOrd
     const out = { base: 0n, quote: 0n };
     for (const o of store.forWallet(wallet)) {
         if (o.claimTx || o.market !== marketAddress || o.id === excludeOrderId) continue;
-        if (o.status !== 'open' && o.status !== 'unclaimed') continue;
+        if (!['open', 'replacing', 'unclaimed'].includes(o.status) && !o.leftWaiting) continue;
         // Off the book but not judged yet: only count what was seen filling.
         const filled = o.status === 'unclaimed' ? BigInt(o.baseAtoms)
             : left.has(o.sequenceNumber) ? BigInt(o.baseAtoms) - left.get(o.sequenceNumber) : BigInt(o.filledAtoms || '0');

@@ -30,7 +30,7 @@ export default function EditOrderModal({ order, onClose, onDone }) {
       const prepared = await postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, size: typed ?? 'remaining', acknowledgePriceRisk });
       setBusy('Approve in your wallet…');
       const res = await signAndSubmit(prepared, signAllTransactions);
-      toast({ kind: 'success', title: 'Order updated', message: `${formatAmount(prepared.summary.size)} at ${price}. Any change in funds went back to your wallet.`, link: explorerTx(res.signature) });
+      toast({ kind: 'success', title: 'Order updated', message: `${formatAmount(prepared.summary.size)} at ${price}`, link: explorerTx(res.signature) });
       onDone?.();
       onClose();
     } catch (err) {
@@ -68,7 +68,7 @@ export default function EditOrderModal({ order, onClose, onDone }) {
             {formatAmount(filled)} of {formatAmount(order.size)} already {order.side === 'buy' ? 'bought' : 'sold'}, so {formatAmount(left)} is left.
           </p>
         )}
-        <p className="muted small">Replaces the order in one transaction. Anything already filled, and any funds the new order doesn&apos;t need, go straight back to your wallet.</p>
+        <p className="muted small">Replaces the order in one transaction. {filled / order.size > 1e-9 ? `What it has already ${order.side === 'buy' ? 'bought' : 'sold'} stays in the market until you collect it.` : ''} If you make it smaller, the difference goes back to your wallet.</p>
         {riskMessage && <p className="danger-text small">{riskMessage}</p>}
         {error && <p className="danger-text small">{error}</p>}
       </div>

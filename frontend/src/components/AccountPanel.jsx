@@ -6,7 +6,7 @@ import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
 import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
-import { isDustLeft, isFilledCancel } from '../utils/orders';
+import { isDustLeft, isFilledCancel, isWaiting } from '../utils/orders';
 import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
@@ -110,6 +110,18 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   }, [action]);
   // A filled order's proceeds: withdraws everything waiting on its market.
   const collect = (o) => run(o.id, { url: '/api/orders/withdraw', body: { market: o.market } }, 'Withdrawn to wallet');
+  // What open orders have filled so far can be collected while they keep trading. It's one pot per
+  // market, so one row per market gets the button: the one that filled, unless a row there already
+  // collects everything (a finished or expired order's).
+  const collectOn = new Map(); // order id -> [{ symbol, amount }]
+  for (const [address, tokens] of Object.entries(account?.waiting || {})) {
+    const rows = shownOpen.filter(o => o.market === address);
+    if (rows.some(o => isWaiting(o) || o.status === 'expired')) continue;
+    const resting = rows.filter(o => o.status === 'open');
+    const row = resting.find(o => o.remaining < o.size) || resting[0];
+    if (row) collectOn.set(row.id, tokens);
+  }
+  const collectPartial = (o) => run(`partial:${o.id}`, { url: '/api/orders/withdraw', body: { market: o.market } }, 'Collected to wallet');
   // Cancel all covers what's listed: every market's orders, or this one's.
   const cancellable = shownOpen.filter(o => o.status === 'open' || o.status === 'expired');
   const withdraw = () => run('withdraw', { url: '/api/orders/withdraw', body: { market: market.address } }, 'Withdrawn to wallet');
@@ -156,6 +168,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
             market={market}
             onCancel={tab === 'Open orders' ? cancel : null}
             onCollect={collect}
+            collectOn={collectOn}
+            onCollectPartial={collectPartial}
             onEdit={tab === 'Open orders' ? setEditing : null}
             busy={busy}
             empty={tab === 'Open orders' ? (elsewhere ? `No open orders on this market (${elsewhere} on other markets)` : 'No open orders') : chain && !chain.scan?.done ? 'Reading your history from the blockchain…' : 'No past orders yet'}
@@ -184,7 +198,7 @@ function expiresIn(o) {
   return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
 }
 
-function OrdersTable({ orders, market, onCancel, onCollect, onEdit, busy, empty }) {
+function OrdersTable({ orders, market, onCancel, onCollect, collectOn, onCollectPartial, onEdit, busy, empty }) {
   if (!orders.length) return <div className="ap-empty muted">{empty}</div>;
   return (
     <table className="ap-table">
@@ -222,6 +236,11 @@ function OrdersTable({ orders, market, onCancel, onCollect, onEdit, busy, empty 
               </td>
               {onCancel && <td className="num muted">{o.status === 'expired' ? 'expired' : o.status === 'unclaimed' ? '—' : (expiresIn(o) || 'never')}</td>}
               <td className="r ap-actions">
+                {onCancel && collectOn.has(o.id) && (
+                  <button type="button" className="btn small primary" disabled={!!busy} onClick={() => onCollectPartial(o)} title="Move what has filled so far to your wallet. The order stays on the book.">
+                    {busy === `partial:${o.id}` ? '…' : `Collect ${collectOn.get(o.id).map(t => `${formatAmount(t.amount)} ${t.symbol}`).join(' + ')}`}
+                  </button>
+                )}
                 {onEdit && o.status === 'open' && o.source !== 'chain' && !isDustLeft(o) && (
                   <button type="button" className="btn small" disabled={!!busy} onClick={() => onEdit(o)}>Edit</button>
                 )}

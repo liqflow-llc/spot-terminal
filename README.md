@@ -51,7 +51,8 @@ half a minute; nothing is signed in advance or kept for later.
   trading are left alone. A fill is only offered once the order is known to have filled, by the same check
   that records it (`orders/keeper.js`), so what's collected and what's in the history can't disagree.
 - **Cancel all** works the same way, for every market or only the open one.
-- **Cancelling or editing** also collects what's waiting in that market.
+- **Cancelling** also collects what's waiting in that market. **Editing** only moves the order: what it had
+  filled stays in the market, still recorded as that order's (`leftWaiting`), until it's collected.
 
 Until December 29, 2026 each order also signed a durable-nonce *claim* that the keeper submitted
 when it filled, so proceeds arrived by themselves. Wallets warn about durable nonces, rightly: such a

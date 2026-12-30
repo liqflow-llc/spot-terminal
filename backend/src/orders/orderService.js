@@ -304,6 +304,7 @@ export class OrderService {
             if (o.market !== market || o.claimTx || exclude.has(o.id)) continue;
             let atoms = null;
             if (o.status === 'unclaimed') atoms = BigInt(o.baseAtoms);
+            else if (o.leftWaiting) atoms = BigInt(o.filledAtoms || '0');
             else if ((o.status === 'open' || o.status === 'expired') && o.sequenceNumber) {
                 const resting = this.markets.allOrders(market).find(r => r.sequenceNumber.toString() === o.sequenceNumber);
                 if (resting) atoms = BigInt(o.baseAtoms) - BigInt(resting.numBaseAtoms.toString());
@@ -319,7 +320,7 @@ export class OrderService {
             const o = this.store.get(id);
             if (!o || BigInt(atoms) <= BigInt(o.collectedAtoms || '0')) continue;
             const done = (o.status === 'unclaimed' || o.status === 'claimed') && BigInt(atoms) >= BigInt(o.baseAtoms);
-            this.store.update(id, { collectedAtoms: atoms, ...(done ? { status: 'claimed', claimSignature: signature, claimedAt: Date.now(), ...extra } : {}) });
+            this.store.update(id, { collectedAtoms: atoms, ...(o.leftWaiting ? { leftWaiting: undefined } : {}), ...(done ? { status: 'claimed', claimSignature: signature, claimedAt: Date.now(), ...extra } : {}) });
         }
     }
 
@@ -800,7 +801,7 @@ export class OrderService {
             if (replaced) this.store.update(replaced.id, { status: 'open' });
             throw err;
         }
-        if (replaced) this.markCancelled(replaced.id, { replacedBy: order.id, cancelSignature: signature });
+        if (replaced) this.markCancelled(replaced.id, { replacedBy: order.id, cancelSignature: signature, leftWaiting: pending.leavesWaiting || undefined });
         this.markCollected(pending.collects, signature, { collectedInto: order.id });
         this.recordLanded({ kind: replaced ? 'edit' : 'place', wallet: pending.wallet, sig: signature, moves: pending.moves, fills: pending.fills, market: order.market, orderId: order.id });
 
@@ -1293,8 +1294,9 @@ export class OrderService {
     }
 
     /**
-     * Change an open order's price and/or size in ONE transaction: cancel it, place the new one,
-     * and return the old order's partial-fill proceeds and any surplus to the wallet.
+     * Change an open order's price and/or size in ONE transaction: cancel it and place the new one.
+     * Funds only move by the difference: a bigger order takes more, a smaller one gives some back.
+     * What the old order already sold or bought stays in the market until its owner collects it.
      * `size`: the new order's amount, or 'remaining' for whatever is unfilled at this moment.
      */
     async prepareEdit({ wallet, orderId, price, size, acknowledgePriceRisk = false }) {
@@ -1326,24 +1328,21 @@ export class OrderService {
         const lockMint = lockIsBase ? ctx.baseMint : ctx.quoteMint;
         const lockProgram = lockIsBase ? ctx.baseTokenProgram : ctx.quoteTokenProgram;
         const proceedsMint = lockIsBase ? ctx.quoteMint : ctx.baseMint;
-        const proceedsProgram = lockIsBase ? ctx.quoteTokenProgram : ctx.baseTokenProgram;
 
-        // What the cancel releases, and the old order's own proceeds from partial fills.
+        // What the cancel releases, and whether the old order has fills nobody collected yet.
         const oldLock = isBid ? quoteForBase(old.mantissa, old.exponent, remaining, true) : remaining;
         const filled = BigInt(old.baseAtoms) - remaining;
         const uncollected = filled - BigInt(old.collectedAtoms || '0'); // the rest was withdrawn already
-        const earned = uncollected > 0n ? (isBid ? uncollected : quoteForBase(old.mantissa, old.exponent, uncollected, false)) : 0n;
         // Free funds already in the seat, minus what belongs to the wallet's other orders.
         const seat = ctx.market.hasSeat(walletPk);
         const inSeat = (isBase) => (seat ? BigInt(ctx.market.getWithdrawableBalanceAtoms(walletPk, isBase).toString()) : 0n);
-        const freeLock = inSeat(lockIsBase), freeProceeds = inSeat(!lockIsBase);
-        const oldProceeds = earned < freeProceeds ? earned : freeProceeds; // each fill rounds down
+        const freeLock = inSeat(lockIsBase);
         const reserved = claimReservations(this.store, walletPk.toBase58(), old.market, ctx.market, old.id);
         const waiting = waitingProceeds(this.store, walletPk.toBase58(), old.market, ctx.market, old.id);
         const reservedLock = lockIsBase ? reserved.base + waiting.base : reserved.quote + waiting.quote;
         const available = (freeLock > reservedLock ? freeLock - reservedLock : 0n) + oldLock;
         const depositAtoms = econ.lockAtoms > available ? econ.lockAtoms - available : 0n;
-        const surplus = available > econ.lockAtoms ? available - econ.lockAtoms : 0n;
+        const surplus = oldLock > econ.lockAtoms ? oldLock - econ.lockAtoms : 0n;
 
         if (depositAtoms > 0n) {
             const walletBalance = await this.tokenBalanceAtoms(walletPk, lockMint, lockProgram, ctx.lamports);
@@ -1356,8 +1355,8 @@ export class OrderService {
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
         const tx = new Transaction({ feePayer: walletPk, blockhash, lastValidBlockHeight });
         tx.add(...priorityIxs(PLACE_CU));
-        tx.add(ataIx({ payer: walletPk, owner: walletPk, mint: ctx.baseMint, tokenProgram: ctx.baseTokenProgram }));
-        tx.add(ataIx({ payer: walletPk, owner: walletPk, mint: ctx.quoteMint, tokenProgram: ctx.quoteTokenProgram }));
+        const movesFunds = depositAtoms > 0n || surplus > 0n;
+        if (movesFunds) tx.add(ataIx({ payer: walletPk, owner: walletPk, mint: lockMint, tokenProgram: lockProgram }));
         if (isNativeMint(lockMint) && depositAtoms > 0n) tx.add(...wrapSolIxs({ owner: walletPk, lamports: depositAtoms }));
         if (depositAtoms > 0n) tx.add(depositIx({ trader: walletPk, market: old.market, mint: lockMint, tokenProgram: lockProgram, amountAtoms: depositAtoms }));
         tx.add(batchUpdateIx({
@@ -1369,8 +1368,7 @@ export class OrderService {
             place: [{ baseAtoms, mantissa: encoded.mantissa, exponent: encoded.exponent, isBid, orderType: old.postOnly ? OrderType.PostOnly : OrderType.Limit, lastValidSlot: old.lastValidSlot || 0 }],
         }));
         if (surplus > 0n) tx.add(withdrawIx({ trader: walletPk, market: old.market, mint: lockMint, tokenProgram: lockProgram, amountAtoms: surplus }));
-        if (oldProceeds > 0n) tx.add(withdrawIx({ trader: walletPk, market: old.market, mint: proceedsMint, tokenProgram: proceedsProgram, amountAtoms: oldProceeds }));
-        if (isNativeMint(ctx.baseMint) || isNativeMint(ctx.quoteMint)) tx.add(unwrapSolIx({ owner: walletPk }));
+        if (movesFunds && isNativeMint(lockMint)) tx.add(unwrapSolIx({ owner: walletPk }));
         await this.simulateOrThrow(tx);
 
         const id = crypto.randomUUID();
@@ -1394,9 +1392,9 @@ export class OrderService {
             moves: [
                 { mint: lockMint, atoms: depositAtoms, dir: 'in' },
                 { mint: lockMint, atoms: surplus, dir: 'out' },
-                { mint: proceedsMint, atoms: oldProceeds, dir: 'out' },
             ],
             fills: [{ orderId: old.id, filledAtoms: filled }],
+            leavesWaiting: uncollected > 0n,
         });
         return {
             step: 'sign',
@@ -1528,9 +1526,9 @@ export class OrderService {
             }
             const chain = expiredElsewhere.filter(o => o.market === address && left.has(o.sequenceNumber));
             const reserved = claimReservations(this.store, wallet, address, market, new Set(batch.map(o => o.id)));
-            const free = BigInt(market.getWithdrawableBalanceAtoms(walletPk, true).toString()) > reserved.base
-                || BigInt(market.getWithdrawableBalanceAtoms(walletPk, false).toString()) > reserved.quote;
-            if (free || chain.length || batch.some(o => left.has(o.sequenceNumber))) targets.push({ market: address, batch, chain });
+            const freeOf = (isBase, held) => { const have = BigInt(market.getWithdrawableBalanceAtoms(walletPk, isBase).toString()); return have > held ? have - held : 0n; };
+            const free = { base: freeOf(true, reserved.base), quote: freeOf(false, reserved.quote) };
+            if (free.base > 0n || free.quote > 0n || chain.length || batch.some(o => left.has(o.sequenceNumber))) targets.push({ market: address, batch, chain, free });
         }
         return targets;
     }

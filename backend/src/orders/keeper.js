@@ -80,6 +80,12 @@ export class Keeper extends EventEmitter {
 
     /** Filled orders whose proceeds have left the market without us (withdrawn through another app). */
     settleWithdrawnElsewhere() {
+        for (const order of this.store.leftWaiting?.() || []) {
+            const market = this.markets.get(order.market);
+            const wallet = new PublicKey(order.wallet);
+            if (!market || (market.hasSeat(wallet) && BigInt(market.getWithdrawableBalanceAtoms(wallet, order.proceedsIsBase).toString()) > 0n)) continue;
+            this.store.update(order.id, { leftWaiting: undefined });
+        }
         for (const order of this.store.unclaimed()) {
             const market = this.markets.get(order.market);
             // Only judge on market data newer than the fill (every market is re-scanned each minute).

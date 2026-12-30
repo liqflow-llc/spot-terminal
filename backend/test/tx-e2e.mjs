@@ -66,7 +66,7 @@ const { connection } = await import('../src/solana.js');
 // web3.js reuses a blockhash for up to 30 s; on this validator one lives ~8 s. Always fetch fresh.
 connection._blockhashWithExpiryBlockHeight = () => connection.getLatestBlockhash('confirmed');
 const { ManifestMarkets } = await import('../src/venues/manifest/markets.js');
-const { vaultAddress } = await import('../src/venues/manifest/instructions.js');
+const { batchUpdateIx, vaultAddress } = await import('../src/venues/manifest/instructions.js');
 const { OrderStore } = await import('../src/orders/orderStore.js');
 const { OrderService, UserError } = await import('../src/orders/orderService.js');
 const { Keeper, loadKeeperKeypair } = await import('../src/orders/keeper.js');
@@ -462,18 +462,45 @@ await test('A fill is not offered to collect until the order is known to have fi
     assert.equal(ledger.entries.filter(e => e.trade).length, tradesBefore + 1, 'the sale is in the tax records');
 });
 
-await test('Editing a partly filled order keeps what is left of it, and takes nothing more from the wallet', async () => {
+await test('Moving a partly filled order moves nothing else: no funds in or out; what it sold is collected separately', async () => {
     const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '10' });
     await takerBuys(mBQ, 8_000_000n); // sells 4
     const [b0, q0] = [await baseBalance(), await quoteBalance()];
     const prepared = await service.prepareEdit({ wallet, orderId: order.id, price: '30', size: 'remaining' });
     assert.equal(prepared.summary.size, 6);
+    const programs = Transaction.from(Buffer.from(prepared.transactions[0], 'base64')).instructions.map(ix => ix.programId.toBase58());
+    const extras = ['ComputeBudget111111111111111111111111111111', 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'];
+    assert.deepEqual(programs.filter(p => !extras.includes(p)), ['MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms'], 'only the swap of orders: no deposit, no withdrawal');
     const res = await submit(prepared);
     assert.equal(store.get(res.orderId).baseAtoms, '6000000');
     assert.equal(await baseBalance(), b0, 'no more tokens put up for sale');
-    assert.equal(await quoteBalance() - q0, 8_000_000n, 'what it had sold is collected');
+    assert.equal(await quoteBalance(), q0, 'what it had sold is not touched');
+    const [target] = service.collectTargets(maker.publicKey);
+    assert.deepEqual([target.market, target.free], [mBQ, { base: 0n, quote: 8_000_000n }], 'but offered to collect');
+    await withdraw();
+    assert.equal(await quoteBalance() - q0, 8_000_000n);
+    assert.equal(store.get(res.orderId).status, 'open', 'the moved order keeps trading');
+    assert.deepEqual([store.get(order.id).collectedAtoms, store.get(order.id).leftWaiting], ['4000000', undefined]);
+    assert.equal(service.collectTargets(maker.publicKey).length, 0);
     await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
     assert.equal(await baseBalance() - b0, 6_000_000n);
+});
+
+await test('Money a moved order left waiting is never taken for the new one having filled', async () => {
+    const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '8' });
+    await takerBuys(mBQ, 8_000_000n); // sells 4 for 8 QUOTE, and the 4 left at 2 would bring exactly 8 more
+    const { orderId } = await submit(await service.prepareEdit({ wallet, orderId: order.id, price: '2', size: 'remaining' }));
+    // Cancelled through some other app, which leaves everything in the market.
+    const ctx = await service.loadContext(maker.publicKey, mBQ);
+    await sendAndConfirmTransaction(connection, new Transaction().add(batchUpdateIx({
+        trader: maker.publicKey, market: mBQ, baseMint: ctx.baseMint, quoteMint: ctx.quoteMint,
+        baseTokenProgram: ctx.baseTokenProgram, quoteTokenProgram: ctx.quoteTokenProgram, globals: ctx.globals, cancel: [store.get(orderId).sequenceNumber],
+    })), [maker]);
+    await markets.refresh(mBQ);
+    keeperSvc.checkMarket(mBQ);
+    assert.deepEqual([store.get(orderId).status, !!store.get(orderId).missingSince, store.get(orderId).filledAtoms], ['open', true, undefined], 'not filled');
+    await withdraw();
+    store.update(orderId, { status: 'closed' }); // (what the keeper does after five minutes)
 });
 
 await test('Cancel all: every market in one approval, or only the one asked for; lists the orders; fills are collected too', async () => {

@@ -394,7 +394,7 @@ await test('Orders priced >5% through the market need explicit consent', async (
     }
 });
 
-await test('Edit a partly filled order: new price and size, old proceeds and surplus returned, new one fills', async () => {
+await test('Edit a partly filled order: new price and size, surplus returned, old proceeds left to collect, new one fills', async () => {
     const wallet = maker.publicKey.toBase58();
     const order = await placeOrder({ market: mBQ, side: 'sell', price: '3', size: '10' });
     await swap(mBQ, { baseIn: false, inAtoms: 6_000_000n }); // buys 2 BASE at 3
@@ -411,13 +411,15 @@ await test('Edit a partly filled order: new price and size, old proceeds and sur
     const quoteBack = await tokenBalance(maker.publicKey, QUOTE) - quoteBefore;
     log('returned: base', baseBack, 'quote', quoteBack);
     assert.equal(baseBack, 3_000_000n, '8 BASE were left; 5 stay on the book, 3 come back');
-    assert.ok(quoteBack >= 6_000_000n - 10n && quoteBack <= 6_000_100n, `the 2 BASE sold at 3 paid out (got ${quoteBack})`);
+    assert.equal(quoteBack, 0n, 'what it sold is not collected by moving it');
+    assert.equal(old.leftWaiting, true);
     // The new order fills like any other.
     const q2 = await tokenBalance(maker.publicKey, QUOTE);
     await swap(mBQ, { baseIn: false, inAtoms: 25_000_000n });
     await isFilled(fresh.id);
     await withdraw(mBQ);
-    assert.ok(await tokenBalance(maker.publicKey, QUOTE) - q2 >= 20_000_000n, 'edited order sold 5 x 4');
+    assert.ok(await tokenBalance(maker.publicKey, QUOTE) - q2 >= 26_000_000n - 10n, 'the old order\'s 2 x 3 and the edited one\'s 5 x 4');
+    assert.equal(store.get(order.id).leftWaiting, undefined);
 });
 
 await test('Cancel all cancels every order on the market and returns the funds', async () => {
