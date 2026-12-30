@@ -48,7 +48,7 @@ export default function MarketAbout({ market, address }) {
           <p className="market-about-desc">
             {market.noMarket
               ? `Swap ${baseName} (${market.base.symbol}) against ${quoteName} (${market.quote.symbol}) on Solana via Jupiter, or create a zero-fee Manifest on-chain order book on ${BRAND}.`
-              : `Trade ${baseName} (${market.base.symbol}) against ${quoteName} (${market.quote.symbol}) on a Solana on-chain order book with zero trading fees. Limit orders on ${BRAND} run on Manifest and settle directly to your wallet when they fill.`}
+              : `Trade ${baseName} (${market.base.symbol}) against ${quoteName} (${market.quote.symbol}) on a Solana on-chain order book with zero trading fees. Limit orders on ${BRAND} run on Manifest; when one fills, you withdraw it to your wallet.`}
           </p>
           <dl className="market-about-facts">
             <div>
