@@ -170,7 +170,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
         )}
       </div>
       {cancelling && wallet && <SettleAllModal key={wallet} mode="cancel" wallet={wallet} market={cancelling.market} onClose={() => setCancelling(null)} onDone={onChange} />}
-      {editing && <EditOrderModal order={editing} onClose={() => setEditing(null)} onDone={onChange} />}
+      {editing && <EditOrderModal order={{ ...editing, remaining: (orders.find(o => o.id === editing.id) || editing).remaining }} onClose={() => setEditing(null)} onDone={onChange} />}
     </>
   );
 }

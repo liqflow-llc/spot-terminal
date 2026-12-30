@@ -462,6 +462,20 @@ await test('A fill is not offered to collect until the order is known to have fi
     assert.equal(ledger.entries.filter(e => e.trade).length, tradesBefore + 1, 'the sale is in the tax records');
 });
 
+await test('Editing a partly filled order keeps what is left of it, and takes nothing more from the wallet', async () => {
+    const order = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '10' });
+    await takerBuys(mBQ, 8_000_000n); // sells 4
+    const [b0, q0] = [await baseBalance(), await quoteBalance()];
+    const prepared = await service.prepareEdit({ wallet, orderId: order.id, price: '30', size: 'remaining' });
+    assert.equal(prepared.summary.size, 6);
+    const res = await submit(prepared);
+    assert.equal(store.get(res.orderId).baseAtoms, '6000000');
+    assert.equal(await baseBalance(), b0, 'no more tokens put up for sale');
+    assert.equal(await quoteBalance() - q0, 8_000_000n, 'what it had sold is collected');
+    await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
+    assert.equal(await baseBalance() - b0, 6_000_000n);
+});
+
 await test('Cancel all: every market in one approval, or only the one asked for; lists the orders; fills are collected too', async () => {
     const place = (market, price) => placeOrder({ market, side: 'sell', price, size: '3' });
     const [a, b, c] = [await place(mBQ, '30'), await place(mBQ2, '31'), await place(mBQ2, '32')];

@@ -1295,6 +1295,7 @@ export class OrderService {
     /**
      * Change an open order's price and/or size in ONE transaction: cancel it, place the new one,
      * and return the old order's partial-fill proceeds and any surplus to the wallet.
+     * `size`: the new order's amount, or 'remaining' for whatever is unfilled at this moment.
      */
     async prepareEdit({ wallet, orderId, price, size, acknowledgePriceRisk = false }) {
         const walletPk = parseWallet(wallet);
@@ -1311,7 +1312,8 @@ export class OrderService {
         if (old.lastValidSlot && this.markets.slot > old.lastValidSlot) throw new UserError('This order has expired; withdraw it instead.');
 
         const isBid = old.isBid;
-        const baseAtoms = toAtoms(size, ctx.baseDecimals);
+        const remaining = BigInt(resting.numBaseAtoms.toString());
+        const baseAtoms = size === 'remaining' ? remaining : toAtoms(size, ctx.baseDecimals);
         if (baseAtoms <= 0n) throw new UserError('Order size is too small');
         let encoded;
         try {
@@ -1327,7 +1329,6 @@ export class OrderService {
         const proceedsProgram = lockIsBase ? ctx.quoteTokenProgram : ctx.baseTokenProgram;
 
         // What the cancel releases, and the old order's own proceeds from partial fills.
-        const remaining = BigInt(resting.numBaseAtoms.toString());
         const oldLock = isBid ? quoteForBase(old.mantissa, old.exponent, remaining, true) : remaining;
         const filled = BigInt(old.baseAtoms) - remaining;
         const uncollected = filled - BigInt(old.collectedAtoms || '0'); // the rest was withdrawn already
@@ -1401,7 +1402,7 @@ export class OrderService {
             step: 'sign',
             id,
             transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')],
-            summary: { title: 'Edit order', detail: 'Replaces the order in one approval.' },
+            summary: { title: 'Edit order', detail: 'Replaces the order in one approval.', size: Number(baseAtoms) / 10 ** ctx.baseDecimals },
         };
     }
 

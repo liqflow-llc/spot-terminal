@@ -5,7 +5,7 @@ import { useToast } from './Toasts.jsx';
 import { postJSON } from '../services/api';
 import { reportError } from '../services/report';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
-import { toInputString } from '../utils/format';
+import { formatAmount, toInputString, toInputStringDown } from '../utils/format';
 
 /** Change an open order's price and amount: one approval replaces the order. */
 export default function EditOrderModal({ order, onClose, onDone }) {
@@ -13,7 +13,12 @@ export default function EditOrderModal({ order, onClose, onDone }) {
   const toast = useToast();
   // Dragging the order's line on the chart opens this with the new price filled in.
   const [price, setPrice] = useState(toInputString(order.initialPrice ?? order.price, 10));
-  const [amount, setAmount] = useState(toInputString(order.size, order.baseDecimals));
+  // The new order is for what's left of this one, which can shrink while this is open: until the
+  // user types an amount, it follows the order, and the server uses what's left at that moment.
+  const left = order.remaining ?? order.size;
+  const [typed, setTyped] = useState(null);
+  const amount = typed ?? toInputStringDown(left, order.baseDecimals);
+  const filled = order.size - left;
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
   const [riskMessage, setRiskMessage] = useState(null); // backend's far-from-market warning
@@ -22,10 +27,10 @@ export default function EditOrderModal({ order, onClose, onDone }) {
     setError(null);
     setBusy('Preparing…');
     try {
-      const prepared = await postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, size: amount, acknowledgePriceRisk });
+      const prepared = await postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, size: typed ?? 'remaining', acknowledgePriceRisk });
       setBusy('Approve in your wallet…');
       const res = await signAndSubmit(prepared, signAllTransactions);
-      toast({ kind: 'success', title: 'Order updated', message: `${amount} at ${price}. Any change in funds went back to your wallet.`, link: explorerTx(res.signature) });
+      toast({ kind: 'success', title: 'Order updated', message: `${formatAmount(prepared.summary.size)} at ${price}. Any change in funds went back to your wallet.`, link: explorerTx(res.signature) });
       onDone?.();
       onClose();
     } catch (err) {
@@ -57,7 +62,12 @@ export default function EditOrderModal({ order, onClose, onDone }) {
     >
       <div className="edit-order">
         <label className="of-field"><span className="of-field-label">Price</span><input inputMode="decimal" value={price} onChange={e => { setRiskMessage(null); setPrice(clean(e.target.value)); }} autoFocus /></label>
-        <label className="of-field"><span className="of-field-label">Amount</span><input inputMode="decimal" value={amount} onChange={e => setAmount(clean(e.target.value))} /></label>
+        <label className="of-field"><span className="of-field-label">Amount</span><input inputMode="decimal" value={amount} onChange={e => setTyped(clean(e.target.value))} /></label>
+        {filled / order.size > 1e-9 && (
+          <p className="muted small">
+            {formatAmount(filled)} of {formatAmount(order.size)} already {order.side === 'buy' ? 'bought' : 'sold'}, so {formatAmount(left)} is left.
+          </p>
+        )}
         <p className="muted small">Replaces the order in one transaction. Anything already filled, and any funds the new order doesn&apos;t need, go straight back to your wallet.</p>
         {riskMessage && <p className="danger-text small">{riskMessage}</p>}
         {error && <p className="danger-text small">{error}</p>}
