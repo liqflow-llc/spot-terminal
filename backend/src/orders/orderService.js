@@ -27,7 +27,7 @@ import {
     orderEconomics, quoteForBase, unwrapSolIx, withdrawIx, wrapSolIxs,
 } from '../venues/manifest/instructions.js';
 import { errorDetail, log, short } from '../log.js';
-import { claimReservations, waitingProceeds } from './orderStore.js';
+import { claimReservations, filledBeforeEdits, waitingProceeds } from './orderStore.js';
 import { placedSequenceNumber, takerFill } from './sequence.js';
 import { SOL_MINT, recordFill } from './ledger.js';
 
@@ -1297,9 +1297,11 @@ export class OrderService {
      * Change an open order's price and/or size in ONE transaction: cancel it and place the new one.
      * Funds only move by the difference: a bigger order takes more, a smaller one gives some back.
      * What the old order already sold or bought stays in the market until its owner collects it.
-     * `size`: the new order's amount, or 'remaining' for whatever is unfilled at this moment.
+     * `total`: the order's whole amount, counting what it has filled already (also before earlier
+     * edits), as exchanges do. Or `size`: what the new order rests with, 'remaining' for whatever is
+     * unfilled at this moment.
      */
-    async prepareEdit({ wallet, orderId, price, size, acknowledgePriceRisk = false }) {
+    async prepareEdit({ wallet, orderId, price, size, total, acknowledgePriceRisk = false }) {
         const walletPk = parseWallet(wallet);
         const old = this.store.get(orderId);
         if (!old || old.wallet !== walletPk.toBase58()) throw new UserError('Order not found');
@@ -1315,7 +1317,12 @@ export class OrderService {
 
         const isBid = old.isBid;
         const remaining = BigInt(resting.numBaseAtoms.toString());
-        const baseAtoms = size === 'remaining' ? remaining : toAtoms(size, ctx.baseDecimals);
+        const filledTotal = filledBeforeEdits(this.store, old) + BigInt(old.baseAtoms) - remaining;
+        const baseAtoms = total != null ? toAtoms(total, ctx.baseDecimals) - filledTotal
+            : size === 'remaining' ? remaining : toAtoms(size, ctx.baseDecimals);
+        if (total != null && baseAtoms <= 0n && filledTotal > 0n) {
+            throw new UserError(`This order has already ${isBid ? 'bought' : 'sold'} ${formatAtoms(filledTotal, ctx.baseDecimals)}. Enter a larger amount, or cancel the order to stop it here.`);
+        }
         if (baseAtoms <= 0n) throw new UserError('Order size is too small');
         let encoded;
         try {
@@ -1400,7 +1407,7 @@ export class OrderService {
             step: 'sign',
             id,
             transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')],
-            summary: { title: 'Edit order', detail: 'Replaces the order in one approval.', size: Number(baseAtoms) / 10 ** ctx.baseDecimals },
+            summary: { title: 'Edit order', detail: 'Replaces the order in one approval.', size: Number(baseAtoms) / 10 ** ctx.baseDecimals, total: Number(baseAtoms + filledTotal) / 10 ** ctx.baseDecimals },
         };
     }
 

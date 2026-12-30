@@ -93,6 +93,38 @@ export class OrderStore {
     }
 }
 
+/** The orders this one replaced by being edited, newest first. (A failed edit replaced nothing.) */
+export function earlierOrders(store, order) {
+    const out = [];
+    for (let o = order; o?.replaces && o.status !== 'failed';) {
+        o = store.get(o.replaces);
+        if (o) out.push(o);
+    }
+    return out;
+}
+
+/** What this order had filled before it was last edited, in base atoms. */
+export const filledBeforeEdits = (store, order) => earlierOrders(store, order).reduce((sum, o) => sum + BigInt(o.filledAtoms || '0'), 0n);
+
+/**
+ * An order as its owner knows it. On the book every edit makes a new order; to them it's the same
+ * one, so its size and fills include what it filled before being edited, and it keeps its first time.
+ */
+export function orderTotals(store, order) {
+    const tokens = (atoms) => Number(atoms) / 10 ** order.baseDecimals;
+    const earlier = earlierOrders(store, order);
+    const before = filledBeforeEdits(store, order);
+    const out = { size: tokens(BigInt(order.baseAtoms) + before), createdAt: earlier.at(-1)?.createdAt ?? order.createdAt };
+    if (before > 0n) {
+        out.filledBefore = tokens(before);
+        out.earlierFills = earlier.filter(o => BigInt(o.filledAtoms || '0') > 0n).map(o => ({ price: o.price, size: tokens(o.filledAtoms) }));
+    }
+    // How much a finished order filled. While it rests, the live book says so.
+    const filled = BigInt(order.filledAtoms || '0') + before;
+    if (filled > 0n && order.status !== 'open' && order.status !== 'expired') out.filled = tokens(filled);
+    return out;
+}
+
 /**
  * Proceeds already sitting in a market seat that this wallet's older orders' pre-signed payouts
  * count on (partial fills of resting orders, full fills awaiting their claim), in atoms.

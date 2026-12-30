@@ -10,7 +10,7 @@ import { tokenWarnings } from './tokens/tokenRisk.js';
 import { ManifestMarkets } from './venues/manifest/markets.js';
 import { ArcherVenue } from './venues/archer/archer.js';
 import { TradeStore, SUPPORTED_RESOLUTIONS } from './marketdata/tradeStore.js';
-import { OrderStore, claimReservations } from './orders/orderStore.js';
+import { OrderStore, claimReservations, orderTotals } from './orders/orderStore.js';
 import { OrderService, UserError, DUST_LEFT } from './orders/orderService.js';
 import { Keeper, loadKeeperKeypair } from './orders/keeper.js';
 import { Ledger } from './orders/ledger.js';
@@ -669,6 +669,12 @@ app.get('/api/account', rateLimit('account', 40, 60_000), async (req, res) => {
     const s = markets.summary(address) || (isPairId(address) ? await pairSummary(address) : null);
     judgeFills(wallet);
     const out = { orders: orderStore.forWallet(wallet).slice(0, 100).map(publicOrder), wallet: null, inMarket: null };
+    // An order being replaced by an edit right now: the new one stands for it already.
+    for (const o of out.orders) {
+        const old = o.replaces && o.status !== 'failed' && out.orders.find(r => r.id === o.replaces);
+        if (old) old.replacedBy ||= o.id;
+    }
+    out.orders.sort((a, b) => b.createdAt - a.createdAt);
     if (s) {
         const market = markets.get(address);
         const walletBalances = await walletTokenBalances(walletPk, [s.baseMint, s.quoteMint], { [s.baseMint]: s.baseDecimals, [s.quoteMint]: s.quoteDecimals });
@@ -847,10 +853,7 @@ app.get('/api/history', rateLimit('account', 40, 60_000), async (req, res) => {
 function publicOrder(o) {
     const { claimTx, nearClaimTx, ...rest } = o;
     const symbol = `${registry.display(o.baseMint).symbol}/${registry.display(o.quoteMint).symbol}`;
-    const out = { ...rest, symbol, size: Number(o.baseAtoms) / 10 ** o.baseDecimals };
-    // How much a finished order filled. While it rests, `remaining` (read from the live book) says so.
-    if (o.filledAtoms && o.status !== 'open' && o.status !== 'expired') out.filled = Number(o.filledAtoms) / 10 ** o.baseDecimals;
-    return out;
+    return { ...rest, symbol, ...orderTotals(orderStore, o) };
 }
 
 const NATIVE = 'So11111111111111111111111111111111111111112';

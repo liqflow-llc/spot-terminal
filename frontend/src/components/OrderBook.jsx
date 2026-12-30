@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatAmount, formatPrice, priceDecimals } from '../utils/format';
-import { isDustLeft } from '../utils/orders';
+import { isDustLeft, leftOf } from '../utils/orders';
 import './OrderBook.css';
 import { VENUE_INFO } from '../venues';
 import Tooltip from './Tooltip.jsx';
@@ -37,7 +37,7 @@ function ownLevels(orders, market, tick) {
   if (!market) return out;
   for (const o of orders || []) {
     if (o.status !== 'open' && o.status !== 'replacing') continue;
-    const left = o.remaining ?? o.size;
+    const left = leftOf(o);
     if (!(left > 0) || !(o.price > 0) || isDustLeft(o)) continue; // (a filled order's leftover sliver isn't worth marking)
     const inverted = o.baseMint === market.quote.mint && o.quoteMint === market.base.mint;
     if (!inverted && !(o.baseMint === market.base.mint && o.quoteMint === market.quote.mint)) continue;

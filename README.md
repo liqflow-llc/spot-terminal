@@ -53,6 +53,8 @@ half a minute; nothing is signed in advance or kept for later.
 - **Cancel all** works the same way, for every market or only the open one.
 - **Cancelling** also collects what's waiting in that market. **Editing** only moves the order: what it had
   filled stays in the market, still recorded as that order's (`leftWaiting`), until it's collected.
+  On the book an edit is a new order, but it's shown as the same one (`orderTotals`): its amount and fills
+  include what it filled before, and it keeps its original time.
 
 Until December 29, 2026 each order also signed a durable-nonce *claim* that the keeper submitted
 when it filled, so proceeds arrived by themselves. Wallets warn about durable nonces, rightly: such a

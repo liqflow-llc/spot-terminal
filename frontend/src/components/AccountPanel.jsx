@@ -6,7 +6,7 @@ import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
 import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
-import { isDustLeft, isFilledCancel, isWaiting } from '../utils/orders';
+import { isDustLeft, isFilledCancel, isWaiting, leftOf } from '../utils/orders';
 import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
@@ -52,7 +52,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   const [allMarkets, setAllMarkets] = useState(true); // open orders: every market, or only this one
 
   const orders = account?.orders || [];
-  const open = orders.filter(o => OPEN.has(o.status));
+  // An edited order is one order: only its latest version is listed, with everything it filled.
+  const open = orders.filter(o => OPEN.has(o.status) && !o.replacedBy);
   const shownOpen = allMarkets ? open : open.filter(o => o.market === market?.address);
   const elsewhere = open.length - shownOpen.length;
 
@@ -75,7 +76,7 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   useEffect(() => setChain(null), [wallet]);
   const recorded = new Set(orders.filter(o => o.sequenceNumber).map(o => `${o.market}:${o.sequenceNumber}`));
   const history = [
-    ...orders.filter(o => !OPEN.has(o.status)),
+    ...orders.filter(o => !OPEN.has(o.status) && !o.replacedBy),
     ...(chain?.orders || []).filter(o => !OPEN.has(o.status) && !recorded.has(`${o.market}:${o.sequenceNumber}`)),
     ...(chain?.trades || []).map(t => ({ ...t, status: 'trade', filled: t.size })),
   ].map(o => (isFilledCancel(o) ? { ...o, status: 'filled' } : o))
@@ -210,7 +211,8 @@ function OrdersTable({ orders, market, onCancel, onCollect, collectOn, onCollect
       </thead>
       <tbody>
         {orders.map(o => {
-          const filled = o.status === 'claimed' ? 1 : o.filled != null && o.size ? o.filled / o.size : o.remaining != null ? 1 - o.remaining / o.size : null;
+          const filled = o.status === 'claimed' ? 1 : o.filled != null && o.size ? o.filled / o.size : o.remaining != null || o.filledBefore ? 1 - leftOf(o) / o.size : null;
+          const earlier = o.earlierFills?.map(f => `${formatAmount(f.size)} at ${formatPrice(f.price)}`).join(', ');
           const link = o.claimSignature || o.cancelSignature || o.placeSignature || o.signature;
           return (
             <tr key={o.id} className={o.market === market?.address ? '' : 'other-market'}>
@@ -219,7 +221,7 @@ function OrdersTable({ orders, market, onCancel, onCollect, collectOn, onCollect
               <td className={o.side === 'buy' ? 'bid' : 'ask'}>{o.side === 'buy' ? 'Buy' : 'Sell'}</td>
               <td className="r num">{formatPrice(o.price)}</td>
               <td className="r num">{formatAmount(o.size)}</td>
-              <td className="r num">{filled == null ? '—' : `${Math.max(0, Math.min(100, filled * 100)).toFixed(1)}%`}</td>
+              <td className="r num" title={earlier ? `Includes what it ${o.side === 'buy' ? 'bought' : 'sold'} before you changed the order: ${earlier}` : undefined}>{filled == null ? '—' : `${Math.max(0, Math.min(100, filled * 100)).toFixed(1)}%`}</td>
               <td>
                 {o.status === 'trade'
                   ? <span className="status claimed" title={[o.venue === 'jupiter' && o.dexes?.length ? `Routed through ${o.dexes.join(', ')}.` : '', placedThrough(o)].filter(Boolean).join(' ')}>{tradeLabel(o)}</span>

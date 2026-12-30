@@ -6,6 +6,7 @@ import { postJSON } from '../services/api';
 import { reportError } from '../services/report';
 import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
 import { formatAmount, toInputString, toInputStringDown } from '../utils/format';
+import { leftOf } from '../utils/orders';
 
 /** Change an open order's price and amount: one approval replaces the order. */
 export default function EditOrderModal({ order, onClose, onDone }) {
@@ -13,12 +14,13 @@ export default function EditOrderModal({ order, onClose, onDone }) {
   const toast = useToast();
   // Dragging the order's line on the chart opens this with the new price filled in.
   const [price, setPrice] = useState(toInputString(order.initialPrice ?? order.price, 10));
-  // The new order is for what's left of this one, which can shrink while this is open: until the
-  // user types an amount, it follows the order, and the server uses what's left at that moment.
-  const left = order.remaining ?? order.size;
+  // The amount is the whole order's, counting what has filled, like the list shows. More can fill
+  // while this is open; the server takes off what has filled by the time it's saved.
   const [typed, setTyped] = useState(null);
-  const amount = typed ?? toInputStringDown(left, order.baseDecimals);
-  const filled = order.size - left;
+  const amount = typed ?? toInputStringDown(order.size, order.baseDecimals);
+  const filled = order.size - leftOf(order);
+  const partly = filled / order.size > 1e-9;
+  const verb = order.side === 'buy' ? 'bought' : 'sold';
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
   const [riskMessage, setRiskMessage] = useState(null); // backend's far-from-market warning
@@ -27,10 +29,10 @@ export default function EditOrderModal({ order, onClose, onDone }) {
     setError(null);
     setBusy('Preparing…');
     try {
-      const prepared = await postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, size: typed ?? 'remaining', acknowledgePriceRisk });
+      const prepared = await postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, ...(typed == null ? { size: 'remaining' } : { total: typed }), acknowledgePriceRisk });
       setBusy('Approve in your wallet…');
       const res = await signAndSubmit(prepared, signAllTransactions);
-      toast({ kind: 'success', title: 'Order updated', message: `${formatAmount(prepared.summary.size)} at ${price}`, link: explorerTx(res.signature) });
+      toast({ kind: 'success', title: 'Order updated', message: `${formatAmount(prepared.summary.total)} at ${price}`, link: explorerTx(res.signature) });
       onDone?.();
       onClose();
     } catch (err) {
@@ -44,7 +46,7 @@ export default function EditOrderModal({ order, onClose, onDone }) {
     }
   }
 
-  const valid = Number(price) > 0 && Number(amount) > 0;
+  const valid = Number(price) > 0 && Number(amount) > (partly ? filled : 0);
   const clean = (v) => v.replace(/[^0-9.]/g, '');
   return (
     <Modal
@@ -63,12 +65,14 @@ export default function EditOrderModal({ order, onClose, onDone }) {
       <div className="edit-order">
         <label className="of-field"><span className="of-field-label">Price</span><input inputMode="decimal" value={price} onChange={e => { setRiskMessage(null); setPrice(clean(e.target.value)); }} autoFocus /></label>
         <label className="of-field"><span className="of-field-label">Amount</span><input inputMode="decimal" value={amount} onChange={e => setTyped(clean(e.target.value))} /></label>
-        {filled / order.size > 1e-9 && (
+        {partly && (
           <p className="muted small">
-            {formatAmount(filled)} of {formatAmount(order.size)} already {order.side === 'buy' ? 'bought' : 'sold'}, so {formatAmount(left)} is left.
+            {Number(amount) > filled
+              ? `${formatAmount(filled)} of this is already ${verb}. The other ${formatAmount(typed == null ? leftOf(order) : Number(amount) - filled)} goes on the book at the new price.`
+              : `${formatAmount(filled)} is already ${verb}, so the amount has to be larger than that. To stop here, cancel the order instead.`}
           </p>
         )}
-        <p className="muted small">Replaces the order in one transaction. {filled / order.size > 1e-9 ? `What it has already ${order.side === 'buy' ? 'bought' : 'sold'} stays in the market until you collect it.` : ''} If you make it smaller, the difference goes back to your wallet.</p>
+        <p className="muted small">Replaces the order in one transaction. {partly ? `What it has already ${verb} stays in the market until you collect it.` : ''} If you make it smaller, the difference goes back to your wallet.</p>
         {riskMessage && <p className="danger-text small">{riskMessage}</p>}
         {error && <p className="danger-text small">{error}</p>}
       </div>

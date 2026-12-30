@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CandlestickSeries, HistogramSeries, createChart } from 'lightweight-charts';
 import { ammTicker, createDatafeed } from '../services/datafeed';
 import { formatAmount } from '../utils/format';
-import { isWaiting } from '../utils/orders';
+import { isWaiting, leftOf } from '../utils/orders';
 import { useTheme } from '../theme';
 
 // The chart for installs without TradingView's licensed Advanced Charts bundle (it can't be in the
@@ -117,7 +117,7 @@ export default function LightweightChart({ address, market, ammOnly = false, onT
         lineStyle: 2,
         axisLabelVisible: true,
         title: isWaiting(o) ? `${o.side === 'buy' ? 'Bought' : 'Sold'} ${formatAmount(o.size)}`
-          : `${o.side === 'buy' ? 'Buy' : 'Sell'} ${formatAmount(o.remaining ?? o.size)}`,
+          : `${o.side === 'buy' ? 'Buy' : 'Sell'} ${formatAmount(leftOf(o))}`,
       }));
   }, [orders, address, status]);
 

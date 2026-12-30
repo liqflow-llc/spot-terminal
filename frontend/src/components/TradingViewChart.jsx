@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { ammTicker, createDatafeed } from '../services/datafeed';
 import { formatAmount, priceDecimals } from '../utils/format';
-import { isFilledCancel, isWaiting } from '../utils/orders';
+import { isFilledCancel, isWaiting, leftOf, placedSize } from '../utils/orders';
 import { createOrderBoxes } from './chartOrderBoxes';
 import { reportError } from '../services/report';
 import { useTheme } from '../theme';
@@ -282,7 +282,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
       const buy = o.side === 'buy';
       chart.createShape({ time: Math.floor((o.filledAt || o.almostFilledAt || o.claimedAt || o.updatedAt || o.createdAt) / 1000), price: o.price }, {
         shape: buy ? 'arrow_up' : 'arrow_down',
-        text: `${buy ? 'Bought' : 'Sold'} ${formatQty(o.size)}`,
+        text: `${buy ? 'Bought' : 'Sold'} ${formatQty(placedSize(o))}`, // what sold at this price; earlier fills were at others
         lock: true,
         disableSelection: true,
         disableSave: true,
@@ -309,7 +309,7 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
         id: o.id,
         key: `${lineKey(o, address)}|${theme}`,
         label: `${side}${expired ? ' · expired' : resting || waiting ? '' : '…'}`,
-        quantity: formatQty(waiting ? o.size : o.remaining ?? o.size),
+        quantity: formatQty(waiting ? o.size : leftOf(o)),
         color: expired ? MUTED : o.side === 'buy' ? BID : ASK,
         background: CHART_THEME[theme].bg,
         movable: resting && o.source !== 'chain',
@@ -368,5 +368,5 @@ export default function TradingViewChart({ address, market, ammOnly = false, onT
   );
 }
 
-const lineKey = (o, address) => `${address}|${o.price}|${o.remaining ?? o.size}|${o.status}`;
+const lineKey = (o, address) => `${address}|${o.price}|${leftOf(o)}|${o.status}`;
 const formatQty = (n) => formatAmount(n);

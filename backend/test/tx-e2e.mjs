@@ -67,7 +67,7 @@ const { connection } = await import('../src/solana.js');
 connection._blockhashWithExpiryBlockHeight = () => connection.getLatestBlockhash('confirmed');
 const { ManifestMarkets } = await import('../src/venues/manifest/markets.js');
 const { batchUpdateIx, vaultAddress } = await import('../src/venues/manifest/instructions.js');
-const { OrderStore } = await import('../src/orders/orderStore.js');
+const { OrderStore, orderTotals } = await import('../src/orders/orderStore.js');
 const { OrderService, UserError } = await import('../src/orders/orderService.js');
 const { Keeper, loadKeeperKeypair } = await import('../src/orders/keeper.js');
 const { Ledger } = await import('../src/orders/ledger.js');
@@ -484,6 +484,29 @@ await test('Moving a partly filled order moves nothing else: no funds in or out;
     assert.equal(service.collectTargets(maker.publicKey).length, 0);
     await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
     assert.equal(await baseBalance() - b0, 6_000_000n);
+});
+
+await test('An edited order is still the same order: amount, fills and time carry over, edit after edit', async () => {
+    const first = await placeOrder({ market: mBQ, side: 'sell', price: '2', size: '10' });
+    const move = async (id, change) => store.get((await submit(await service.prepareEdit({ wallet, orderId: id, ...change }))).orderId);
+    const view = (o) => { const t = orderTotals(store, store.get(o.id)); return [t.size, t.filledBefore, t.filled, t.createdAt === first.createdAt]; };
+    await takerBuys(mBQ, 8_000_000n); // 4 at 2
+    const second = await move(first.id, { price: '2.5', size: 'remaining' });
+    assert.deepEqual(view(second), [10, 4, undefined, true]);
+    await takerBuys(mBQ, 5_000_000n); // 2 at 2.5
+    // The amount typed is the whole order's: 12, of which 6 have sold.
+    const stale = service.prepareEdit({ wallet, orderId: second.id, price: '30', total: '6' });
+    await expectUserError(stale, /already sold 6.*larger amount/);
+    const third = await move(second.id, { price: '30', total: '12' });
+    assert.equal(third.baseAtoms, '6000000');
+    assert.deepEqual(view(third), [12, 6, undefined, true]);
+    assert.deepEqual(orderTotals(store, third).earlierFills, [{ price: 2.5, size: 2 }, { price: 2, size: 4 }]);
+    // An edit that never lands leaves the order as it was.
+    assert.deepEqual(orderTotals(store, { ...third, id: 'x', status: 'failed', replaces: third.id }).filledBefore, undefined);
+    const q0 = await quoteBalance();
+    await submit(await service.prepareCancel({ wallet, orderId: third.id }));
+    assert.equal(await quoteBalance() - q0, 13_000_000n, 'cancelling collects all of its sales');
+    assert.deepEqual(view(third), [12, 6, 6, true]);
 });
 
 await test('Money a moved order left waiting is never taken for the new one having filled', async () => {
