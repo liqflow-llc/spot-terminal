@@ -1648,7 +1648,7 @@ function renderIndex(html, req, { found = true } = {}) {
     const s = m && markets.summary(m[1]);
     const canonicalPath = s ? `/trade/${canonicalMarketAddress(s)}` : req.path;
     const url = `${origin}${canonicalPath}`;
-    const image = `${origin}/og.png`;
+    const image = `${origin}/og.png?v=2`; // new number for a new picture: sites keep the old one by its address
     const noindex = isNoindexPath(req, found);
     const tags = [
         `<meta name="description" content="${escapeHtml(description)}" />`,

@@ -6,7 +6,8 @@ import Modal from './Modal.jsx';
 import TokenIcon from './TokenIcon.jsx';
 import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { abandon, explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { shortAddress } from '../utils/format';
 import './CreateMarketModal.css';
 import { reportError } from '../services/report';
@@ -47,7 +48,8 @@ export const createPairProps = (baseMint, quoteMint) => (PRESET_QUOTES[quoteMint
  */
 export default function CreateMarketModal({ initialBase = '', initialQuote = null, initialOther = '', mode = 'create', onClose }) {
   const trading = mode === 'trade';
-  const { publicKey, signAllTransactions } = useWallet();
+  const { publicKey } = useWallet();
+  const sign = useSign();
   const { setVisible } = useWalletModal();
   const toast = useToast();
   const navigate = useNavigate();
@@ -87,22 +89,26 @@ export default function CreateMarketModal({ initialBase = '', initialQuote = nul
 
   async function create() {
     let { prepared } = stage;
+    const shown = prepared.summary.costSol;
     setError(null);
     setStage({ step: 'signing', prepared });
+    // Prepared again on the click: a transaction only lives about half a minute, and reading this
+    // dialog (or an attempt that failed) uses that up. If an earlier attempt did create the
+    // market after all, the server says so, and we go there instead of making a second one.
+    const prepareAgain = async () => {
+      const next = await postJSON('/api/markets/create', { wallet: publicKey.toBase58(), baseMint: base.data.token.mint, quoteMint: quote.mint });
+      if (next.step === 'exists') { go(next.market); return null; }
+      prepared = next;
+      if (next.summary.costSol <= shown * 1.05) return next;
+      setError('The cost changed. Check it, then create the market.');
+      setStage({ step: 'confirm', prepared });
+      return null;
+    };
     try {
-      // Prepared again on the click: a transaction only lives about half a minute, and reading this
-      // dialog (or an attempt that failed) uses that up. If an earlier attempt did create the
-      // market after all, the server says so, and we go there instead of making a second one.
-      const shown = prepared.summary.costSol;
-      postJSON('/api/tx/abandon', { id: prepared.id }).catch(() => {});
-      prepared = await postJSON('/api/markets/create', { wallet: publicKey.toBase58(), baseMint: base.data.token.mint, quoteMint: quote.mint });
-      if (prepared.step === 'exists') { go(prepared.market); return; }
-      if (prepared.summary.costSol > shown * 1.05) {
-        setError('The cost changed. Check it, then create the market.');
-        setStage({ step: 'confirm', prepared });
-        return;
-      }
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      abandon(prepared);
+      const fresh = await prepareAgain();
+      const res = fresh && await sign(fresh, prepareAgain);
+      if (!res) return;
       toast({ kind: 'success', title: `${base.data.token.symbol}/${quote.symbol} market created`, message: 'Place the first order to start the book.', link: explorerTx(res.signature) });
       go(res.market);
     } catch (err) {

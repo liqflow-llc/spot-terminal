@@ -2,6 +2,7 @@
 // to sign. Behaves like a person with a wallet, controllable from the test:
 //
 //   window.__wallet.delayMs = 15000   // takes this long to approve (blockhash expiry, etc.)
+//   window.__wallet.delaysMs = [12000]  // only the next approval(s) take this long (wallet and Ledger locked)
 //   window.__wallet.reject = true     // the user clicks Reject
 //   window.__wallet.tamper = true     // the wallet changes the transaction before signing
 //   window.__signCount                // approvals so far (one signAllTransactions = one approval)
@@ -20,12 +21,12 @@ export async function installMockWallet(page, keypair) {
             tx.partialSign(keypair);
             return tx.serialize({ requireAllSignatures: false }).toString('base64');
         }
-        if (tamper) probe.message.recentBlockhash = probe.message.recentBlockhash.replace(/^./, c => (c === '1' ? '2' : '1'));
+        if (tamper) probe.message.compiledInstructions.at(-1).data[0] ^= 1;
         probe.sign([keypair]);
         return Buffer.from(probe.serialize()).toString('base64');
     });
     await page.evaluateOnNewDocument((address, pubkeyBytes) => {
-        window.__wallet = { delayMs: 0, reject: false, tamper: false };
+        window.__wallet = { delayMs: 0, delaysMs: [], reject: false, tamper: false };
         const b64ToBytes = (b64) => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
         const bytesToB64 = (bytes) => btoa(String.fromCharCode(...bytes));
         const listeners = { change: new Set() };
@@ -61,7 +62,8 @@ export async function installMockWallet(page, keypair) {
                     signTransaction: async (...inputs) => {
                         window.__signCount = (window.__signCount || 0) + 1; // one call = one approval
                         const { delayMs, reject, tamper } = window.__wallet;
-                        if (delayMs) await new Promise(r => setTimeout(r, delayMs));
+                        const wait = window.__wallet.delaysMs.shift() ?? delayMs;
+                        if (wait) await new Promise(r => setTimeout(r, wait));
                         // What wallets throw when the user declines (wallet-adapter matches on it).
                         if (reject) throw Object.assign(new Error('User rejected the request.'), { code: 4001 });
                         const out = [];

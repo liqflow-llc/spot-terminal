@@ -7,7 +7,8 @@ import MarketOrder from './MarketOrder.jsx';
 import { NoMarketNotice } from './NoMarketPanel.jsx';
 import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { formatAmount, formatPrice, priceDecimals, toInputString, toInputStringDown } from '../utils/format';
 import '../legal/Legal.css';
 import { REPO_URL } from '../brand';
@@ -32,7 +33,8 @@ function adverseDeviation(side, price, reference) {
 }
 
 export default function OrderForm({ market, book, account, pickedPrice, onPlaced }) {
-  const { publicKey, signAllTransactions } = useWallet();
+  const { publicKey } = useWallet();
+  const sign = useSign();
   const { setVisible } = useWalletModal();
   const toast = useToast();
   const [side, setSide] = useState('buy');
@@ -157,9 +159,9 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
     .finally(() => setRiskPrompt(null));
 
   /** Prepare, asking for explicit consent if the price is far through the market. */
-  async function prepareChecked() {
-    let ack = false;
-    if (risky) {
+  async function prepareChecked(consented = false) {
+    let ack = consented;
+    if (risky && !ack) {
       if (!await confirmRisk(null)) return null;
       ack = true;
       setBusy('Preparing…');
@@ -184,7 +186,12 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
       const prepared = await prepareChecked();
       if (!prepared) return;
       setBusy('Approve in your wallet…');
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      const res = await sign(prepared, async () => {
+        const next = await prepareChecked(risky);
+        if (next) setBusy('Approve in your wallet…');
+        return next;
+      });
+      if (!res) return;
       if (res.swap) {
         const got = side === 'buy' ? `${formatAmount(res.swap.outAmount)} ${base.symbol}` : `${formatAmount(res.swap.outAmount)} ${quote.symbol}`;
         const filledBase = side === 'buy' ? res.swap.outAmount : res.swap.inAmount;

@@ -4,13 +4,15 @@ import Modal from './Modal.jsx';
 import { useToast } from './Toasts.jsx';
 import { postJSON } from '../services/api';
 import { reportError } from '../services/report';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { formatAmount, toInputString, toInputStringDown } from '../utils/format';
 import { leftOf } from '../utils/orders';
 
 /** Change an open order's price and amount: one approval replaces the order. */
 export default function EditOrderModal({ order, onClose, onDone }) {
-  const { publicKey, signAllTransactions } = useWallet();
+  const { publicKey } = useWallet();
+  const sign = useSign();
   const toast = useToast();
   // Dragging the order's line on the chart opens this with the new price filled in.
   const [price, setPrice] = useState(toInputString(order.initialPrice ?? order.price, 10));
@@ -29,9 +31,10 @@ export default function EditOrderModal({ order, onClose, onDone }) {
     setError(null);
     setBusy('Preparing…');
     try {
-      const prepared = await postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, ...(typed == null ? { size: 'remaining' } : { total: typed }), acknowledgePriceRisk });
+      const prepare = () => postJSON('/api/orders/edit', { wallet: publicKey.toBase58(), orderId: order.id, price, ...(typed == null ? { size: 'remaining' } : { total: typed }), acknowledgePriceRisk });
+      const prepared = await prepare();
       setBusy('Approve in your wallet…');
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      const res = await sign(prepared, prepare);
       toast({ kind: 'success', title: 'Order updated', message: `${formatAmount(prepared.summary.total)} at ${price}`, link: explorerTx(res.signature) });
       onDone?.();
       onClose();

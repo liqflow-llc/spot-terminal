@@ -35,7 +35,10 @@ Activity and book quality, measured on-chain from mainnet on October 4, 2026:
 ## Wallet abstraction
 
 Users never wrap SOL or deposit by hand. Every approval is one ordinary transaction, valid for
-half a minute; nothing is signed in advance or kept for later.
+half a minute; nothing is signed in advance or kept for later. Unlocking a wallet and a Ledger can
+take longer than that: an approval that comes too late is never sent, and the app asks the wallet
+again with a fresh request for the same thing (`hooks/useSign.js`). A wallet may also refresh the
+blockhash itself after the review (Ledger's two-step signing); nothing else in it may change.
 
 - **Placing an order** creates token accounts, wraps SOL if needed, claims a Manifest seat, deposits
   what the order locks (using what already waits in that market first), places it, and sends

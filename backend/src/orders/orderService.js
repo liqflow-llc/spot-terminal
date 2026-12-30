@@ -15,8 +15,8 @@
 import crypto from 'crypto';
 import bs58 from 'bs58';
 import {
-    AddressLookupTableAccount, ComputeBudgetProgram, NONCE_ACCOUNT_LENGTH, NonceAccount, PublicKey,
-    SystemProgram, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction,
+    AddressLookupTableAccount, ComputeBudgetProgram, Message, NONCE_ACCOUNT_LENGTH, NonceAccount, PublicKey,
+    SystemProgram, Transaction, TransactionInstruction, TransactionMessage, VersionedMessage, VersionedTransaction,
 } from '@solana/web3.js';
 import { Market } from '@bonasa-tech/manifest-sdk';
 import { getAssociatedTokenAddressSync, NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from '@solana/spl-token';
@@ -34,7 +34,10 @@ import { SOL_MINT, recordFill } from './ledger.js';
 const PLACE_CU = 400_000;
 const CANCEL_CU = 300_000;
 const PRIORITY_MICROLAMPORTS = 50_000;
-const PREPARE_TTL_MS = 3 * 60 * 1000;
+// How long a request can wait in the wallet. Longer than a transaction lives: a wallet can put a
+// fresh blockhash in once the user has approved (Ledger's two-step signing).
+const PREPARE_TTL_MS = 10 * 60 * 1000;
+const MIN_BLOCKS_LEFT = 15; // about 3 s: with less, a transaction may not make it into a block
 const CREATE_MARKET_CU = 100_000;
 const MAX_SLIPPAGE_BPS = 1000;
 const CANCEL_ALL_MAX = 6;
@@ -76,11 +79,13 @@ export async function slotSeconds() {
 
 const NEVER_LANDED = "The network didn't pick up this transaction before it expired, so nothing changed and you weren't charged. Please try again.";
 
+const TOO_SLOW = 'This took too long to approve and expired, so nothing was sent. Please try again.';
+
 /** What a failed send means for the user; null if it isn't one we can explain. */
 function explainSendError(err) {
     const msg = err?.message || '';
     if (/blockhash not found|block height exceeded|has expired/i.test(msg)) {
-        return 'This took too long to approve and expired, so nothing was sent. Please try again.';
+        return TOO_SLOW;
     }
     if (/insufficient (funds|lamports)|no record of a prior credit/i.test(msg)) {
         return NOT_ENOUGH_SOL;
@@ -206,7 +211,20 @@ function fitsInPacket(tx) {
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
-/** A signed versioned transaction must carry exactly the message we built, signed by the wallet. */
+/**
+ * Whether a signed message is the one we built. Only the blockhash may differ: it says how long the
+ * transaction is valid, not what it does, and a wallet may refresh it after a slow review.
+ */
+function isPrepared(message, expected, blockhash, { deserialize }) {
+    if (message.equals(expected)) return true;
+    const refreshed = deserialize(expected);
+    refreshed.recentBlockhash = blockhash;
+    return message.equals(Buffer.from(refreshed.serialize()));
+}
+
+const blockhashOf = (tx) => (tx.message ? tx.message.recentBlockhash : tx.recentBlockhash);
+
+/** A signed versioned transaction must carry the message we built, signed by the wallet. */
 function verifyVersioned(b64, expectedMessage, walletPk) {
     let tx;
     try {
@@ -215,7 +233,7 @@ function verifyVersioned(b64, expectedMessage, walletPk) {
         throw new UserError('Malformed signed transaction');
     }
     const message = Buffer.from(tx.message.serialize());
-    if (!message.equals(expectedMessage)) throw new UserError('Signed transaction does not match the prepared one');
+    if (!isPrepared(message, expectedMessage, tx.message.recentBlockhash, VersionedMessage)) throw new UserError('Signed transaction does not match the prepared one');
     const signers = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures);
     const index = signers.findIndex(k => k.equals(walletPk));
     const signature = index >= 0 ? tx.signatures[index] : null;
@@ -583,14 +601,36 @@ export class OrderService {
         } catch {
             throw new UserError('Malformed signed transaction');
         }
-        if (!tx.serializeMessage().equals(expected)) throw new UserError('Signed transaction does not match the prepared one');
+        if (!isPrepared(tx.serializeMessage(), expected, tx.recentBlockhash, { deserialize: Message.from })) throw new UserError('Signed transaction does not match the prepared one');
         const sig = tx.signatures.find(x => x.publicKey.equals(walletPk));
         if (!sig?.signature) throw new UserError('Transaction is missing the wallet signature');
         if (!tx.verifySignatures(false)) throw new UserError('Invalid signature');
         return tx;
     }
 
-    async send(tx, { blockhash, lastValidBlockHeight }) {
+    /**
+     * Before anything is sent: is there time left for every one of these to land? If not, the code
+     * lets the app prepare a fresh request and ask the wallet again (services/signing.js), which is
+     * safe exactly because none of these were sent.
+     * @returns blockhash -> last block height it's valid at
+     */
+    async lifetimes(pending, txs) {
+        const lastValid = new Map([pending, pending.swap].filter(p => p?.blockhash).map(p => [p.blockhash, p.lastValidBlockHeight]));
+        const used = [...new Set(txs.map(blockhashOf))];
+        const refreshed = used.filter(h => !lastValid.has(h));
+        const [height, latest, ...alive] = await Promise.all([
+            connection.getBlockHeight('confirmed'),
+            refreshed.length ? connection.getLatestBlockhash('confirmed') : null,
+            ...refreshed.map(h => connection.isBlockhashValid(h, { commitment: 'processed' }).then(r => r.value)),
+        ]);
+        // One the wallet put in itself: it can't outlive the newest there is.
+        refreshed.forEach((h, i) => lastValid.set(h, alive[i] ? latest.lastValidBlockHeight : 0));
+        if (used.some(h => lastValid.get(h) - height < MIN_BLOCKS_LEFT)) throw Object.assign(new UserError(TOO_SLOW), { code: 'EXPIRED' });
+        return lastValid;
+    }
+
+    async send(tx, { lastValid }) {
+        const blockhash = blockhashOf(tx), lastValidBlockHeight = lastValid.get(blockhash);
         let signature, res, resend;
         try {
             const raw = tx.serialize();
@@ -666,6 +706,7 @@ export class OrderService {
         if (!pending) throw new UserError('This request has expired or was already sent, so nothing more was sent. Please refresh and try again if needed.');
         const txs = this.verifySigned(pending, signed);
         this.pending.delete(id);
+        pending.lastValid = await this.lifetimes(pending, txs);
 
         if (pending.kind === 'swap') {
             const signature = await this.send(txs[0], pending);
@@ -756,7 +797,7 @@ export class OrderService {
             const [swapTx, ...orderTxs] = txs;
             let swapSignature;
             try {
-                swapSignature = await this.send(swapTx, pending.swap);
+                swapSignature = await this.send(swapTx, pending);
             } catch (err) {
                 throw new UserError(`The instant fill didn't go through (${err.message.slice(0, 100)}), so nothing was placed. Please try again.`);
             }

@@ -1,9 +1,13 @@
 import { Transaction, VersionedTransaction } from '@solana/web3.js';
 import { postJSON } from './api';
 
+/** Let go of a request that won't be signed. */
+export const abandon = (prepared) => { postJSON('/api/tx/abandon', { id: prepared.id }).catch(() => {}); };
+
 /**
  * Sign every transaction the backend prepared in ONE wallet approval, then hand them back.
- * The backend checks they are byte-for-byte what it built before sending anything.
+ * The backend checks they are what it built (only a blockhash the wallet refreshed may differ)
+ * before sending anything. Components use hooks/useSign.js, which asks again if it took too long.
  */
 export async function signAndSubmit(prepared, signAllTransactions) {
   // Market orders come from Jupiter as versioned transactions; everything else is legacy.
@@ -18,7 +22,7 @@ export async function signAndSubmit(prepared, signAllTransactions) {
   } catch (err) {
     // Rejected (or the wallet failed): let the server free what this request was holding, so the
     // next attempt doesn't wait for it to time out.
-    postJSON('/api/tx/abandon', { id: prepared.id }).catch(() => {});
+    abandon(prepared);
     throw err;
   }
   return postJSON('/api/tx/submit', {

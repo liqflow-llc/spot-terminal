@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useWallet } from '@solana/wallet-adapter-react';
 import { useWalletModal } from '@solana/wallet-adapter-react-ui';
 import { useToast } from './Toasts.jsx';
 import { getJSON, postJSON } from '../services/api';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
 import { isDustLeft, isFilledCancel, isWaiting, leftOf } from '../utils/orders';
 import { reportError } from '../services/report';
@@ -42,7 +42,7 @@ const placedThrough = (o) => (o.app ? `Placed through ${o.app}.` : '');
 const HISTORY_POLL_MS = 5000;
 
 export default function AccountPanel({ account, market, wallet, onChange, action }) {
-  const { signAllTransactions } = useWallet();
+  const sign = useSign();
   const { setVisible } = useWalletModal();
   const toast = useToast();
   const [tab, setTab] = useState(TABS[0]);
@@ -86,8 +86,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   async function run(key, request, successTitle) {
     setBusy(key);
     try {
-      const prepared = await postJSON(request.url, { wallet, ...request.body });
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      const prepare = () => postJSON(request.url, { wallet, ...request.body });
+      const res = await sign(await prepare(), prepare);
       toast({ kind: 'success', title: successTitle, link: explorerTx(res.signature) });
       onChange?.();
     } catch (err) {

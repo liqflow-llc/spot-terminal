@@ -7,7 +7,8 @@ import Modal from './Modal.jsx';
 import { useToast } from './Toasts.jsx';
 import CollectAllButton from './CollectAllButton.jsx';
 import { getJSON, postJSON } from '../services/api';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { CONTACT_EMAIL } from '../legal/legalMeta.js';
 import '../legal/Legal.css';
 import './AccountPage.css';
@@ -33,7 +34,8 @@ const TAX_APPS = [
 ];
 
 export default function AccountPage() {
-  const { publicKey, signAllTransactions } = useWallet();
+  const { publicKey } = useWallet();
+  const sign = useSign();
   const wallet = publicKey?.toBase58() || null;
   const toast = useToast();
   const [payout, setPayout] = useState(null);
@@ -77,10 +79,10 @@ export default function AccountPage() {
   async function moveFunds(m) {
     setBusy(`funds:${m.market}`);
     try {
-      const prepared = m.collectOrderId
-        ? await postJSON('/api/orders/cancel', { wallet, orderId: m.collectOrderId })
-        : await postJSON('/api/orders/withdraw', { wallet, market: m.market });
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      const prepare = () => (m.collectOrderId
+        ? postJSON('/api/orders/cancel', { wallet, orderId: m.collectOrderId })
+        : postJSON('/api/orders/withdraw', { wallet, market: m.market }));
+      const res = await sign(await prepare(), prepare);
       toast({ kind: 'success', title: m.collectOrderId ? 'Collected to wallet' : 'Withdrawn to wallet', link: explorerTx(res.signature) });
     } catch (err) {
       if (!isUserRejection(err)) {
@@ -98,9 +100,10 @@ export default function AccountPage() {
     setConfirming(false);
     setBusy('Preparing…');
     try {
-      const prepared = await postJSON('/api/payout-accounts/close', { wallet });
+      const prepare = () => postJSON('/api/payout-accounts/close', { wallet });
+      const prepared = await prepare();
       setBusy('Approve in your wallet…');
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      const res = await sign(prepared, prepare);
       toast({
         kind: 'success',
         title: res.refundedSol > 0 ? `Account closed: refunded ${sol(res.refundedSol)}` : 'Account closed',

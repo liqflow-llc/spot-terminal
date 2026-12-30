@@ -4,7 +4,8 @@ import { useWalletModal } from '@solana/wallet-adapter-react-ui';
 import Modal from './Modal.jsx';
 import { useToast } from './Toasts.jsx';
 import { postJSON } from '../services/api';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { abandon, explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { formatAmount, formatPrice, toInputStringDown } from '../utils/format';
 import { reportError } from '../services/report';
 import TokenRiskNote from './TokenRiskNote.jsx';
@@ -27,7 +28,8 @@ const VENUE_NAMES = { 'Manifest': 'Manifest', 'Archer': 'Archer' };
  * to sell; the slippage limit caps the worst price.
  */
 export default function MarketOrder({ market, side, account, onPlaced }) {
-  const { publicKey, signAllTransactions } = useWallet();
+  const { publicKey } = useWallet();
+  const sign = useSign();
   const { setVisible } = useWalletModal();
   const toast = useToast();
   const [amount, setAmount] = useState('');
@@ -98,10 +100,19 @@ export default function MarketOrder({ market, side, account, onPlaced }) {
         setBusy(null);
         if (!await confirmRisk(err.message)) return;
         setBusy('Getting best price…');
-        prepared = await postJSON('/api/swap/prepare', { ...body, acknowledgePriceRisk: true });
+        body.acknowledgePriceRisk = true;
+        prepared = await postJSON('/api/swap/prepare', body);
       }
       setBusy('Approve in your wallet…');
-      const res = await signAndSubmit(prepared, signAllTransactions);
+      const res = await sign(prepared, async (last) => {
+        const next = await postJSON('/api/swap/prepare', body);
+        // Still within what was just approved? Otherwise it's a new decision.
+        if (next.summary.outAmount >= last.summary.minOut) return next;
+        abandon(next);
+        toast({ kind: 'error', title: 'The price moved', message: `You would now get about ${formatAmount(next.summary.outAmount)} ${outToken.symbol} instead of ${formatAmount(last.summary.outAmount)}. Nothing was sent: check the new price, then trade again.` });
+        return null;
+      });
+      if (!res) return;
       toast({
         kind: 'success',
         title: isBuy ? `Bought ${base.symbol}` : `Sold ${base.symbol}`,

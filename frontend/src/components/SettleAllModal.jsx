@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { useWallet } from '@solana/wallet-adapter-react';
 import Modal from './Modal.jsx';
 import { useToast } from './Toasts.jsx';
 import { postJSON } from '../services/api';
 import { reportError } from '../services/report';
-import { explorerTx, isUserRejection, signAndSubmit } from '../services/signing';
+import { abandon, explorerTx, isUserRejection } from '../services/signing';
+import { useSign } from '../hooks/useSign';
 import { formatAmount, formatPrice } from '../utils/format';
 
 const sides = (m) => [m.base, m.quote].filter(t => t.amount > 0);
@@ -28,7 +28,7 @@ const cancelsMore = (shown, next) => {
   return next.some(m => m.orders.some(o => !seen.has(o.id)));
 };
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-const release = (prepared) => prepared && postJSON('/api/tx/abandon', { id: prepared.id }).catch(() => {});
+const release = (prepared) => prepared && abandon(prepared);
 
 const MODES = {
   // Everything waiting for the wallet, in every market.
@@ -52,7 +52,7 @@ const MODES = {
  */
 export default function SettleAllModal({ mode, wallet, market = null, onClose, onDone }) {
   const text = MODES[mode];
-  const { signAllTransactions } = useWallet();
+  const sign = useSign();
   const toast = useToast();
   const [prepared, setPrepared] = useState(null);
   const [step, setStep] = useState('loading'); // loading | ready | signing
@@ -92,10 +92,11 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
   async function confirm() {
     setError(null);
     setStep('signing');
-    try {
-      // Prepared again on the click: a transaction only lives about half a minute, and reading
-      // this dialog uses that up. If it's no longer what was shown, ask again.
-      const next = await prepare(prepared && !cancelling ? picked.map(m => m.market) : null);
+    let next;
+    // Prepared again on the click: a transaction only lives about half a minute, and reading
+    // this dialog uses that up. If it's no longer what was shown, ask again.
+    const prepareAgain = async () => {
+      next = await prepare(prepared && !cancelling ? picked.map(m => m.market) : null);
       // Only the ticked markets were prepared: the unticked ones stay listed, to tick again.
       setPrepared(prepared && !cancelling ? {
         ...next,
@@ -107,11 +108,16 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
       } : next);
       if (prepared && text.needsLook(picked, next.summary.markets)) {
         setError(text.changed);
-        return;
+        return null;
       }
-      if (!prepared) return; // the first look failed: show it before asking for a signature
+      if (!prepared) return null; // the first look failed: show it before asking for a signature
       held.current = null;
-      const res = await signAndSubmit(next, signAllTransactions);
+      return next;
+    };
+    try {
+      const fresh = await prepareAgain();
+      const res = fresh && await sign(fresh, prepareAgain);
+      if (!res) return;
       const landed = new Set(res.collected.map(c => c.market));
       const all = next.summary.markets;
       toast({ kind: 'success', title: text.done, message: amountsText(totals(all.filter(m => landed.has(m.market)))), link: explorerTx(res.signature) });

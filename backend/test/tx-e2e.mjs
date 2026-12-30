@@ -2,7 +2,8 @@
 // person and a real wallet are in the loop. They're the hardest bugs to reproduce by hand, so each
 // one is reproduced here on purpose:
 //   - approving slower than a blockhash lives (~30 s on mainnet): a clear message, nothing
-//     changes, and the signed transaction can never land later
+//     changes, and the signed transaction can never land later; the app then asks the wallet again
+//   - a wallet that puts in a fresh blockhash after a slow review (Ledger's two-step signing)
 //   - rejecting or abandoning a request, a wallet that changes the transaction, the wrong signer,
 //     double submits
 //   - the chain changing between prepare and approval (order filled before the cancel is signed)
@@ -59,7 +60,7 @@ process.env.WS_URL = `ws://127.0.0.1:${RPC_PORT + 1}`;
 process.env.DATA_DIR = dataDir;
 process.env.WATCH_POLL_MS = '1000';
 
-const { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, VersionedTransaction, ComputeBudgetProgram, sendAndConfirmTransaction } = await import('@solana/web3.js');
+const { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionMessage, VersionedTransaction, ComputeBudgetProgram, sendAndConfirmTransaction } = await import('@solana/web3.js');
 const spl = await import('@solana/spl-token');
 const { Market, createSwapInstruction } = await import('@bonasa-tech/manifest-sdk');
 const { connection } = await import('../src/solana.js');
@@ -176,7 +177,8 @@ async function expectExpired(prepared, state) {
     await outliveABlockhash();
     const before = await state();
     const ledgerBefore = ledger.entries.length;
-    await expectUserError(submit(prepared, signed), /took too long to approve and expired/);
+    const { code } = await expectUserError(submit(prepared, signed), /took too long to approve and expired/);
+    assert.equal(code, 'EXPIRED', 'the app knows it can safely ask again');
     assert.equal(ledger.entries.length, ledgerBefore, 'nothing recorded for tax: nothing happened');
     await assert.rejects(connection.sendRawTransaction(Buffer.from(signed[0], 'base64')), 'the expired signed transaction is dead');
     assert.deepEqual(await state(), before, 'nothing changed');
@@ -274,6 +276,41 @@ await test('A wallet that changes the transaction is refused, and the request ca
     const res = await submit(prepared);
     assert.equal(store.get(res.orderId).status, 'open');
     await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
+});
+
+await test('A wallet that refreshes the blockhash after a slow review: accepted, but nothing else may change', async () => {
+    const refresh = (prepared, blockhash, opts) => {
+        const tx = Transaction.from(Buffer.from(prepared.transactions[0], 'base64'));
+        tx.recentBlockhash = blockhash;
+        return sign({ transactions: [tx.serialize({ requireAllSignatures: false }).toString('base64')] }, maker, opts);
+    };
+    const prepared = await service.prepareOrder({ wallet, market: mBQ, side: 'sell', price: '61', size: '1' });
+    const old = Transaction.from(Buffer.from(prepared.transactions[0], 'base64')).recentBlockhash;
+    await outliveABlockhash();
+    const { blockhash } = await connection.getLatestBlockhash('confirmed');
+    assert.notEqual(blockhash, old);
+    await expectUserError(submit(prepared, refresh(prepared, blockhash, { tamper: true })), /does not match/);
+    const res = await submit(prepared, refresh(prepared, blockhash));
+    assert.equal(store.get(res.orderId).status, 'open');
+
+    const cancel = await service.prepareCancel({ wallet, orderId: res.orderId });
+    const madeUp = await expectUserError(submit(cancel, refresh(cancel, Keypair.generate().publicKey.toBase58())), /took too long/);
+    assert.equal(madeUp.code, 'EXPIRED', 'a blockhash the network does not know is as good as an old one');
+    assert.equal(store.get(res.orderId).status, 'open');
+    await submit(await service.prepareCancel({ wallet, orderId: res.orderId }));
+
+    // Swaps are versioned transactions: the same rule.
+    const v0 = (lamports, hash) => new TransactionMessage({
+        payerKey: maker.publicKey, recentBlockhash: hash, instructions: [SystemProgram.transfer({ fromPubkey: maker.publicKey, toPubkey: taker.publicKey, lamports })],
+    }).compileToV0Message();
+    const verify = (message) => {
+        const tx = new VersionedTransaction(message);
+        tx.sign([maker]);
+        return service.verifySigned({ versioned: true, wallet, messages: [Buffer.from(v0(5, old).serialize())] }, [Buffer.from(tx.serialize()).toString('base64')]);
+    };
+    assert.equal(verify(v0(5, old)).length, 1);
+    assert.equal(verify(v0(5, blockhash)).length, 1);
+    assert.throws(() => verify(v0(6, blockhash)), /does not match/);
 });
 
 await test('Signed by a different wallet: refused', async () => {
@@ -648,15 +685,21 @@ await test('UI: first order is one approval; too slow in the wallet → clear me
         await toastSays('order placed', 90_000);
         assert.equal(await page.evaluate(() => window.__signCount), 1, 'one approval, no setup');
 
-        log('UI: approving in the wallet for longer than a blockhash lives');
+        log('UI: approving for longer than a blockhash lives (unlocking the wallet): asked once more, one order');
         await clearToasts();
-        await page.evaluate(() => { window.__wallet.delayMs = 12_000; });
+        const openOrders = () => page.evaluate(() => document.querySelectorAll('.ap-table tbody tr').length);
+        await page.waitForFunction(() => document.querySelectorAll('.ap-table tbody tr').length === 1, { timeout: 30_000 }); // the first order
+        const ordersBefore = await openOrders();
+        await page.evaluate(() => { window.__signCount = 0; window.__wallet.delaysMs = [12_000]; });
         await setField('Amount', '1');
         await clickText('.of-submit', 'Sell');
-        await toastSays('took too long to approve', 60_000);
+        await toastSays('Please approve once more', 60_000);
+        await toastSays('order placed', 60_000);
+        assert.equal(await page.evaluate(() => window.__signCount), 2, 'the wallet was asked twice');
+        await page.waitForFunction((n) => document.querySelectorAll('.ap-table tbody tr').length > n, { timeout: 30_000 }, ordersBefore);
+        assert.equal(await openOrders(), ordersBefore + 1, 'one order, not two');
         const text = await page.evaluate(() => [...document.querySelectorAll('.toast')].map(t => t.textContent).join(' | '));
-        log('UI shows:', text);
-        assert.ok(!/Something went wrong/.test(text));
+        assert.ok(!/took too long|Something went wrong/.test(text), text);
 
         log('UI: rejecting in the wallet');
         await clearToasts();
@@ -693,7 +736,7 @@ await test('UI: first order is one approval; too slow in the wallet → clear me
         assert.equal(await page.evaluate(() => window.__signCount), before + 1, 'one approval');
         await page.waitForFunction(() => !document.querySelector('.modal') && document.querySelector('.collect-all').disabled, { timeout: 30_000 });
 
-        log('UI: creating a market, approved too slowly: the dialog says so, and Try again opens the market');
+        log('UI: creating a market, approved too slowly every time: asked three times, then the dialog says so, and Try again opens the market');
         const FRESH = await spl.createMint(connection, taker, taker.publicKey, null, 6);
         await page.goto(`${base}/trade/${FRESH.toBase58()}-${QUOTE.toBase58()}`, { waitUntil: 'domcontentloaded' });
         await clickText('.no-market-notice button', 'Create');
@@ -701,7 +744,8 @@ await test('UI: first order is one approval; too slow in the wallet → clear me
         await sleep(10_000); // reading the dialog for longer than a blockhash lives costs nothing
         await page.evaluate(() => { window.__wallet.delayMs = 12_000; });
         await clickText('.modal button', 'Create market');
-        await page.waitForFunction(() => /took too long to approve/.test(document.querySelector('.modal .cm-error')?.textContent || ''), { timeout: 60000 });
+        await page.waitForFunction(() => /took too long to approve/.test(document.querySelector('.modal .cm-error')?.textContent || ''), { timeout: 90000 });
+        assert.equal(await page.evaluate(() => window.__signCount), 3, 'then it stops asking');
         await page.evaluate(() => { window.__wallet.delayMs = 0; });
         await clickText('.modal button', 'Try again');
         await page.waitForFunction(() => /^\/trade\/[^-]+$/.test(location.pathname) && !document.querySelector('.modal'), { timeout: 60000 });
