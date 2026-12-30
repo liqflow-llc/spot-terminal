@@ -1515,7 +1515,7 @@ function seoPayload(req) {
             + `<p>When a limit order fills, its proceeds wait in your balance on Manifest until you withdraw them to your wallet; only your own signature can move them. ${brand} charges zero trading fees; you pay Solana network fees and rent.</p>`
             + `<h2>Risks, warranties, and liability</h2>`
             + `<p>Digital asset trading carries substantial risk of loss and tokens are not vetted. The Service is provided as is with no warranty, liability is limited to US$100 to the fullest extent permitted by law, and these Terms are governed by the laws of Florida, USA. Contact: <a href="mailto:support@liqflow.app">support@liqflow.app</a>.</p>`
-            + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, <a href="https://playshardfall.com">ShardFall</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
+            + `<p>Other sites under LiqFlow LLC: <a href="https://liqflow.app">LiqFlow</a>, <a href="https://freebankmoney.com">Free Bank Money</a>, <a href="https://w2w.chat">W2W Chat</a>, and <a href="https://skirmish.cc">Skirmish</a>.</p>`
             + `<p><a href="/privacy">Privacy Policy</a> · <a href="/">All Solana order books</a></p>`
             + `</article>`;
         return { body, initial: null };
