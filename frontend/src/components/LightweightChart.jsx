@@ -3,6 +3,7 @@ import { CandlestickSeries, HistogramSeries, createChart } from 'lightweight-cha
 import { createDatafeed, tickerFor } from '../services/datafeed';
 import { formatAmount } from '../utils/format';
 import { isWaiting, leftOf } from '../utils/orders';
+import { saveChartSettings, saveChartSource, savedChartSettings, savedChartSource } from '../utils/chartSettings';
 import { useTheme } from '../theme';
 
 // The chart for installs without TradingView's licensed Advanced Charts bundle (it can't be in the
@@ -37,10 +38,12 @@ export default function LightweightChart({ address, ammOnly = false, onTrade, or
   const onTradeRef = useRef(onTrade);
   onTradeRef.current = onTrade;
   const { theme } = useTheme();
-  const [resolution, setResolution] = useState('60');
-  const [chosen, setChosen] = useState('amm'); // as on the full chart: only a click changes it
+  const [resolution, setResolution] = useState(() => { const { interval } = savedChartSettings(); return SPAN_S[interval] ? interval : '60'; });
+  const [chosen, setChosen] = useState(savedChartSource); // as on the full chart: only a click changes it, and it's kept
   const [status, setStatus] = useState('loading'); // loading | ready | empty | error
   const [label, setLabel] = useState('');
+  useEffect(() => saveChartSource(chosen), [chosen]);
+  const pickResolution = (id) => { setResolution(id); saveChartSettings({ interval: id }); };
 
   const source = ammOnly && chosen === 'manifest' ? 'amm' : chosen;
   const ticker = tickerFor(address, source);
@@ -118,7 +121,7 @@ export default function LightweightChart({ address, ammOnly = false, onTrade, or
     <div className="lw-wrap">
       <div className="lw-toolbar">
         {INTERVALS.map(([id, text]) => (
-          <button key={id} type="button" className={`lw-btn ${resolution === id ? 'active' : ''}`} onClick={() => setResolution(id)}>{text}</button>
+          <button key={id} type="button" className={`lw-btn ${resolution === id ? 'active' : ''}`} onClick={() => pickResolution(id)}>{text}</button>
         ))}
         <span className="lw-sep" />
         {!ammOnly && <button type="button" className={`lw-btn ${source === 'manifest' ? 'active' : ''}`} onClick={() => setChosen('manifest')} title="Trades on the order book your limit orders rest on">Manifest</button>}

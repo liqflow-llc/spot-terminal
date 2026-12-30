@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createDatafeed, tickerFor } from '../services/datafeed';
 import { formatAmount, priceDecimals } from '../utils/format';
+import { saveChartSettings, saveChartSource, savedChartSettings, savedChartSource } from '../utils/chartSettings';
 import { isFilledCancel, isWaiting, leftOf, placedSize } from '../utils/orders';
 import { createOrderBoxes } from './chartOrderBoxes';
 import { reportError } from '../services/report';
@@ -73,12 +74,15 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
   const readyRef = useRef(false);
   const onTradeRef = useRef(onTrade);
   const addressRef = useRef(address); // the market we should show
-  const shownRef = useRef(null);      // the market the chart was last told to show
+  const shownRef = useRef(null);      // the symbol the chart was last told to show
+  const loadedRef = useRef(null);     // the symbol it has loaded: drawings belong to the symbol they were made on
   const [error, setError] = useState(null);
   // Which chart: the pair's price across every Solana DEX (the default), or the Manifest book's own
   // trades, or what the pair really traded at by any route. Only the visitor's click changes it,
-  // never the market's data. A pair with no Manifest market (ammOnly) has no Manifest chart.
-  const [chosenSource, setSource] = useState('amm');
+  // never the market's data, and the choice is kept for the next visit. A pair with no Manifest
+  // market (ammOnly) has no Manifest chart.
+  const [chosenSource, setSource] = useState(savedChartSource);
+  useEffect(() => saveChartSource(chosenSource), [chosenSource]);
   const source = ammOnly && chosenSource === 'manifest' ? 'amm' : chosenSource;
   const ticker = tickerFor(address, source);
   const toggleRef = useRef(null);
@@ -89,11 +93,62 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
   const [ready, setReady] = useState(0); // bumps when the chart is ready or shows a new market
   const linesRef = useRef(new Map());     // order id -> { key, line }   (open orders)
   const fillsRef = useRef(new Map());     // order id -> shape           (filled orders)
+  const strayRef = useRef(new Set());     // drawings that finished being made after they were dropped
   const boxesRef = useRef(null);          // the boxes on those lines (drag, ✕)
+  const keepSettingsRef = useRef(() => {}); // saves the visitor's chart settings, once restored
   const handlersRef = useRef({});
   handlersRef.current = { onCancelOrder, onMoveOrder };
   onTradeRef.current = onTrade;
   addressRef.current = ticker; // the symbol the chart should show
+
+  /** Switch the chart to another symbol. The order lines go first: on the old one they'd be out of reach. */
+  function showSymbol(symbol) {
+    const chart = widgetRef.current.activeChart();
+    for (const drawn of [linesRef.current, fillsRef.current]) {
+      for (const entry of drawn.values()) {
+        entry.dead = true;
+        if (entry.entityId) { try { chart.removeEntity(entry.entityId); } catch { /* already gone */ } }
+      }
+      drawn.clear();
+    }
+    shownRef.current = symbol;
+    loadedRef.current = null;
+    chart.setSymbol(symbol, () => {
+      if (shownRef.current !== symbol) return; // switched again meanwhile
+      loadedRef.current = symbol;
+      setReady(r => r + 1);
+    });
+  }
+
+  /** Put back the indicators and scale from the last visit, then keep them (and the interval and timezone) saved. */
+  function restoreSettings(widget) {
+    const { studies } = savedChartSettings();
+    try {
+      if (studies) widget.activeChart().applyStudyTemplate(studies);
+    } catch (err) {
+      saveChartSettings({ studies: undefined }); // don't trip over it on every visit
+      reportError('chart_settings_failed', err);
+    }
+    const now = () => {
+      const chart = widget.activeChart();
+      return { interval: chart.resolution(), timezone: chart.getTimezoneApi().getTimezone().id, studies: chart.createStudyTemplate({ saveSymbol: false, saveInterval: false }) };
+    };
+    let last = null;
+    keepSettingsRef.current = () => {
+      try {
+        const settings = now(), text = JSON.stringify(settings);
+        if (text !== last) saveChartSettings(settings);
+        last = text;
+      } catch { /* the chart is loading or gone */ }
+    };
+    widget.subscribe('onAutoSaveNeeded', () => keepSettingsRef.current());
+  }
+  // TradingView reports a change a moment later: a refresh right after one still keeps it.
+  useEffect(() => {
+    const keep = () => keepSettingsRef.current();
+    window.addEventListener('pagehide', keep);
+    return () => window.removeEventListener('pagehide', keep);
+  }, []);
 
   // Create the widget once; market changes are applied with setSymbol below.
   const startedRef = useRef(false);
@@ -106,16 +161,18 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
     const datafeed = createDatafeed((_address, fn) => onTradeRef.current(fn));
     loadLibrary().then(() => {
       if (gone() || !containerRef.current) return;
+      const saved = savedChartSettings();
       const widget = new window.TradingView.widget({
         container: containerRef.current,
         library_path: LIBRARY_PATH,
         datafeed,
         symbol: (shownRef.current = addressRef.current),
-        interval: '60',
+        interval: saved.interval || '60',
+        auto_save_delay: 1,
         locale: 'en',
         theme: themeRef.current,
         autosize: true,
-        timezone: 'Etc/UTC',
+        timezone: saved.timezone || 'Etc/UTC',
         disabled_features: DISABLED_FEATURES,
         enabled_features: ['hide_left_toolbar_by_default'],
         overrides: overridesFor(themeRef.current),
@@ -139,8 +196,10 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
       }).catch(err => reportError('chart_toggle_failed', err));
       widget.onChartReady(() => {
         readyRef.current = true;
+        restoreSettings(widget);
         // The market may have changed while the first chart was still loading.
-        if (shownRef.current !== addressRef.current) widget.activeChart().setSymbol((shownRef.current = addressRef.current));
+        if (shownRef.current !== addressRef.current) showSymbol(addressRef.current);
+        else loadedRef.current = shownRef.current;
         setReady(r => r + 1);
       });
     }).catch(err => !gone() && setError(err.message));
@@ -148,6 +207,8 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
   }, []);
   useEffect(() => () => {
     generationRef.current++;
+    keepSettingsRef.current();
+    keepSettingsRef.current = () => {};
     startedRef.current = false;
     readyRef.current = false;
     boxesRef.current?.destroy();
@@ -169,10 +230,8 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
   }, [theme, ready]);
 
   useEffect(() => {
-    const widget = widgetRef.current;
-    if (widget && readyRef.current && shownRef.current !== ticker) {
-      widget.activeChart().setSymbol((shownRef.current = ticker), () => setReady(r => r + 1));
-    }
+    if (widgetRef.current && readyRef.current && shownRef.current !== ticker) showSymbol(ticker);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ticker]);
 
   // The switch's label shows both charts, the current one highlighted.
@@ -233,6 +292,9 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
     const open = new Map(here.filter(o => LINE_STATUSES.has(o.status) || isWaiting(o)).map(o => [o.id, o]));
     const filled = new Map(here.filter(o => showTrades && isFilled(o)).map(o => [o.id, o]));
     const removeEntity = (id) => { try { chart.removeEntity(id); } catch { /* already gone */ } };
+    drawBoxes([...open.values()]);
+    if (loadedRef.current !== addressRef.current) return; // between two charts: drawn when the new one is there
+    for (const { id } of strayRef.current.size ? chart.getAllShapes() : []) if (strayRef.current.delete(id)) removeEntity(id);
 
     for (const [id, entry] of linesRef.current) {
       const o = open.get(id);
@@ -255,11 +317,10 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
         disableUndo: true,
         overrides: { linecolor: color, linestyle: 2, linewidth: 1 },
       }).then((entityId) => {
-        if (entry.dead) { removeEntity(entityId); return; }
+        if (entry.dead) { strayRef.current.add(entityId); removeEntity(entityId); return; }
         entry.entityId = entityId;
       }).catch(() => linesRef.current.delete(o.id));
     }
-    drawBoxes([...open.values()]);
 
     for (const [id, holder] of fillsRef.current) {
       if (!filled.has(id) || holder.address !== address) {
@@ -282,7 +343,7 @@ export default function TradingViewChart({ address, ammOnly = false, onTrade, or
         disableUndo: true,
         overrides: { color: buy ? BID : ASK, arrowColor: buy ? BID : ASK, fontsize: 11 },
       }).then((entityId) => {
-        if (holder.dead) { removeEntity(entityId); return; }
+        if (holder.dead) { strayRef.current.add(entityId); removeEntity(entityId); return; }
         holder.entityId = entityId;
       }).catch(() => fillsRef.current.delete(o.id));
     }
