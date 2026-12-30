@@ -90,7 +90,7 @@ export default function TradePage() {
             <OrderForm market={market} book={book} account={account} pickedPrice={pickedPrice} onPlaced={refresh} />
           </section>
           <section className="panel area-trades">
-            <Trades trades={trades} market={market} empty={noMarket ? `No ${market?.symbol || ''} order book yet, so no trades to show here. The chart shows where it trades on other Solana DEXs.` : undefined} />
+            <Trades trades={trades} market={market} address={address} wallet={wallet} orders={account?.orders} empty={noMarket ? `No ${market?.symbol || ''} order book yet, so no trades to show here. The chart shows where it trades on other Solana DEXs.` : undefined} />
           </section>
           <section className="panel area-account">
             <AccountPanel account={account} market={market} wallet={wallet} onChange={refresh} action={orderAction} />

@@ -41,6 +41,8 @@ const trades = new TradeStore(markets, (market) => {
     return quoteUsd ? MIN_TRADE_USD / quoteUsd : 0;
 });
 trades.setMaxListeners(0);
+// A restart (a deploy) keeps the trades of the minutes since the last save.
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { trades.save(); process.exit(0); });
 const orderStore = new OrderStore();
 const keeperKeypair = loadKeeperKeypair();
 // A pair with no Manifest market yet ("<baseMint>-<quoteMint>"): traded through Jupiter only, with
@@ -578,10 +580,17 @@ app.get('/api/markets/:address/risk', rateLimit('risk', 30, 60_000), async (req,
     }
 });
 
-app.get('/api/markets/:address/trades', (req, res) => {
-    if (!requireMarket(req, res)) return;
+const TRADES_WAIT_MS = 2500;
+app.get('/api/markets/:address/trades', async (req, res) => {
+    const s = requireMarket(req, res);
+    if (!s) return;
     const limit = Math.min(200, Number(req.query.limit) || 60);
-    const s = markets.summary(req.params.address);
+    // Trades from before our own record, only for a market that traded today (each costs a request
+    // of a small shared budget). If it's slow, the page gets them on its stream.
+    if (s.volume24hAtoms > 0 || gecko.get(s.address)?.volume24hUsd > 0) {
+        const filling = trades.backfill(s.address);
+        if (!trades.recentTrades(s.address, 1).length) await Promise.race([filling, new Promise(r => setTimeout(r, TRADES_WAIT_MS))]);
+    }
     // Archer's recent trades for the pair, when someone is watching it (the stream is subscribed).
     const archerTrades = archerPairMarkets(s).flatMap(m => archerTradesFor(s, archer.recentTrades(m.address), m));
     const merged = [...trades.recentTrades(req.params.address, limit), ...archerTrades].sort((a, b) => b.time - a.time).slice(0, limit);
@@ -689,6 +698,8 @@ app.get('/api/stream', (req, res) => {
     };
     archer.on('trades', onArcherTrades);
     trades.on('trade', onTrade);
+    const onBackfill = (m, older) => { if (m === address) send('trades', older.slice(0, 80)); };
+    trades.on('backfill', onBackfill);
     pushBook();
     const ticker = setInterval(() => send('ticker', marketView(markets.summary(address), { withHiLo: true })), 5000);
     const ping = setInterval(() => res.write(': ping\n\n'), 20000);
@@ -700,6 +711,7 @@ app.get('/api/stream', (req, res) => {
         archer.off('update', onUpdate);
         archer.off('trades', onArcherTrades);
         trades.off('trade', onTrade);
+        trades.off('backfill', onBackfill);
         clearTimeout(bookTimer);
         clearInterval(ticker);
         clearInterval(ping);
@@ -930,6 +942,55 @@ app.get('/api/history', rateLimit('account', 40, 60_000), async (req, res) => {
     } catch (err) {
         log.warn('api', 'history_failed', { wallet: short(walletPk.toBase58()), msg: errorDetail(err) });
         res.status(502).json({ error: 'Could not read the history.' });
+    }
+});
+
+/**
+ * The wallet's own trades of one pair, newest first, in the pair's orientation: every fill of its
+ * orders here, plus what the chain shows (orders placed through other apps, one row each, market
+ * orders on Manifest, and Jupiter swaps).
+ */
+function walletTrades(wallet, s) {
+    const h = chainHistory.get(wallet);
+    const d = deriveHistory(h.items, { markets, wallet, fills: h.fills, decimals: m => registry.display(m).decimals, symbol: () => '' });
+    const recorded = new Set(orderStore.forWallet(wallet).filter(o => o.sequenceNumber).map(o => `${o.market}:${o.sequenceNumber}`));
+    const decimals = { [s.baseMint]: s.baseDecimals, [s.quoteMint]: s.quoteDecimals };
+    const all = [
+        ...taxEntries(wallet).entries.filter(e => e.trade && e.trade.baseMint in decimals)
+            .map(({ at, trade: t }) => ({ ...t, time: at, size: Number(t.baseAtoms) / 10 ** decimals[t.baseMint] })),
+        ...d.orders.filter(o => o.app !== 'SpotTerminal' && o.filled > 0 && !recorded.has(`${o.market}:${o.sequenceNumber}`))
+            .map(o => ({ ...o, time: o.closedAt ?? o.createdAt, size: o.filled, signature: null })),
+        ...d.trades.map((t) => {
+            const { baseMint, quoteMint } = t.baseMint ? t : markets.summary(t.market);
+            return { ...t, baseMint, quoteMint, time: t.createdAt };
+        }),
+    ];
+    const out = [];
+    for (const t of all) {
+        const { time, price, size, side } = t;
+        if (!(price > 0) || !(size > 0)) continue;
+        const extra = { ...(t.signature ? { signature: t.signature } : {}), ...(t.venue === 'jupiter' ? { via: 'jupiter' } : {}) };
+        if (t.baseMint === s.baseMint && t.quoteMint === s.quoteMint) out.push({ time, price, size, side, ...extra });
+        else if (t.baseMint === s.quoteMint && t.quoteMint === s.baseMint) out.push({ time, price: 1 / price, size: size * price, side: side === 'buy' ? 'sell' : 'buy', ...extra });
+    }
+    return { trades: out.sort((a, b) => b.time - a.time), done: h.done };
+}
+app.get('/api/account/trades', rateLimit('account', 40, 60_000), async (req, res) => {
+    let wallet;
+    try {
+        wallet = new PublicKey(String(req.query.wallet)).toBase58();
+    } catch {
+        return res.status(400).json({ error: 'Invalid wallet' });
+    }
+    try {
+        const s = await resolveMarket(String(req.query.market || ''));
+        if (!s) return res.status(404).json({ error: 'Market not found' });
+        const { trades: mine, done } = walletTrades(wallet, s);
+        res.set('Cache-Control', 'no-cache');
+        res.json({ trades: mine.slice(0, 300), done });
+    } catch (err) {
+        log.warn('api', 'wallet_trades_failed', { wallet: short(wallet), msg: errorDetail(err) });
+        res.status(502).json({ error: 'Could not read your trades.' });
     }
 });
 

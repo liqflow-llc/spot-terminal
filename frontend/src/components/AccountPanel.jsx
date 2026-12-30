@@ -76,7 +76,8 @@ export default function AccountPanel({ account, market, wallet, onChange, action
   useEffect(() => setChain(null), [wallet]);
   const recorded = new Set(orders.filter(o => o.sequenceNumber).map(o => `${o.market}:${o.sequenceNumber}`));
   const history = [
-    ...orders.filter(o => !OPEN.has(o.status) && !o.replacedBy),
+    // Not the attempts that never reached the market (approved too late, say): nothing happened.
+    ...orders.filter(o => !OPEN.has(o.status) && !o.replacedBy && o.status !== 'failed'),
     ...(chain?.orders || []).filter(o => !OPEN.has(o.status) && !recorded.has(`${o.market}:${o.sequenceNumber}`)),
     ...(chain?.trades || []).map(t => ({ ...t, status: 'trade', filled: t.size })),
   ].map(o => (isFilledCancel(o) ? { ...o, status: 'filled' } : o))

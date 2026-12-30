@@ -1,5 +1,6 @@
 // Recent trades and 1-minute candles per market, built from the live fill feed.
-// Older chart history is backfilled from GeckoTerminal (which indexes Manifest markets).
+// Older chart history, and trades from before our own record begins, are backfilled from
+// GeckoTerminal (which indexes Manifest markets). Both records are saved, so a restart keeps them.
 import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
@@ -11,6 +12,12 @@ const MAX_TRADES = 300;
 const KEEP_MINUTES = 3 * 24 * 60;
 const SAVE_EVERY_MS = 5 * 60 * 1000;
 const FILE = path.join(config.dataDir, 'candles-1m.json');
+const TRADES_FILE = path.join(config.dataDir, 'trades.json');
+const BACKFILL_BELOW = 50; // trades of our own; with more, there's nothing worth asking for
+const BACKFILL_RETRY_MS = 5 * 60 * 1000;
+// We notice a fill up to a minute after it happened (the scan interval), so a backfilled trade this
+// close before our first own one may be the same trade.
+const SAME_TRADE_MS = 65_000;
 const GT_API = 'https://api.geckoterminal.com/api/v2/networks/solana/pools';
 const GT_CACHE_MS = 5 * 60 * 1000;
 const GECKO_WAIT_MS = 3000;
@@ -31,6 +38,7 @@ export class TradeStore extends EventEmitter {
         this.trades = new Map();  // market -> newest-first trades
         this.candles = new Map(); // market -> Map(minuteStartSec -> [o, h, l, c, vBase])
         this.savedLast = new Map(); // market -> last price before this server started
+        this.backfilledAt = new Map(); // market -> when GeckoTerminal's trades were asked for (Infinity: have them)
         this.gtCache = new Map();
         this.load();
         setInterval(() => this.save(), SAVE_EVERY_MS).unref();
@@ -67,6 +75,41 @@ export class TradeStore extends EventEmitter {
 
     recentTrades(market, limit = 50) {
         return (this.trades.get(market) || []).slice(0, limit);
+    }
+
+    /**
+     * Add the trades of the last 24 hours that happened before our own record of this market begins,
+     * from GeckoTerminal. Emits 'backfill' with them. Once per market.
+     */
+    async backfill(market) {
+        const s = this.markets.summary(market);
+        const own = this.trades.get(market)?.length || 0;
+        if (!s || own >= BACKFILL_BELOW || Date.now() - (this.backfilledAt.get(market) ?? 0) < BACKFILL_RETRY_MS) return;
+        this.backfilledAt.set(market, Date.now());
+        let rows;
+        try {
+            rows = (await geckoFetch(`${GT_API}/${market}/trades`, { priority: own ? 'low' : 'high' }))?.data || [];
+        } catch (err) {
+            log.warn('gecko', 'trades_failed', { market: short(market), msg: err.message });
+            return;
+        }
+        this.backfilledAt.set(market, Infinity);
+        const list = this.trades.get(market) || [];
+        const before = list.length ? list.at(-1).time - SAME_TRADE_MS : Infinity;
+        const older = [];
+        for (const { attributes: a } of rows) {
+            const time = Date.parse(a.block_timestamp), from = Number(a.from_token_amount), to = Number(a.to_token_amount);
+            // What the taker paid with says which way the trade went, whichever token GeckoTerminal calls the base.
+            const buy = a.from_token_address === s.quoteMint && a.to_token_address === s.baseMint;
+            if (!buy && !(a.from_token_address === s.baseMint && a.to_token_address === s.quoteMint)) continue;
+            const [size, quote] = buy ? [to, from] : [from, to];
+            if (!(time < before) || !(size > 0) || !(quote > 0) || quote < this.minQuote(market)) continue;
+            older.push({ time, price: quote / size, size, side: buy ? 'buy' : 'sell', signature: a.tx_hash });
+        }
+        if (!older.length) return;
+        older.sort((a, b) => b.time - a.time);
+        this.trades.set(market, [...list, ...older].slice(0, MAX_TRADES));
+        this.emit('backfill', market, older);
     }
 
     /** Last trade price and 24h stats from our own data (null fields when we have none). */
@@ -173,6 +216,13 @@ export class TradeStore extends EventEmitter {
         } catch {
             // First run.
         }
+        try {
+            for (const [market, rows] of Object.entries(JSON.parse(fs.readFileSync(TRADES_FILE, 'utf8')))) {
+                this.trades.set(market, rows.map(([time, price, size, buy, signature]) => ({ time, price, size, side: buy ? 'buy' : 'sell', ...(signature ? { signature } : {}) })));
+            }
+        } catch {
+            // First run.
+        }
     }
 
     save() {
@@ -183,10 +233,16 @@ export class TradeStore extends EventEmitter {
             if (series.size) out[market] = [...series];
             else this.candles.delete(market);
         }
+        const trades = {};
+        for (const [market, list] of this.trades) {
+            trades[market] = list.map(t => [t.time, t.price, t.size, t.side === 'buy' ? 1 : 0, ...(t.signature ? [t.signature] : [])]);
+        }
         try {
             fs.mkdirSync(config.dataDir, { recursive: true });
-            fs.writeFileSync(`${FILE}.tmp`, JSON.stringify(out));
-            fs.renameSync(`${FILE}.tmp`, FILE);
+            for (const [file, data] of [[FILE, out], [TRADES_FILE, trades]]) {
+                fs.writeFileSync(`${file}.tmp`, JSON.stringify(data));
+                fs.renameSync(`${file}.tmp`, file);
+            }
         } catch (err) {
             log.warn('trades', 'save_failed', { msg: err.message });
         }

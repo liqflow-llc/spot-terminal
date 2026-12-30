@@ -49,7 +49,8 @@ export function useMarketStream(address) {
         // The chart is the Manifest market's own; Archer trades show in the list only.
         if (trade.venue !== 'archer') tradeListeners.current.forEach(fn => fn(trade));
       });
-      // A batch of recent Archer trades when its stream (re)connects: merge without duplicates.
+      // A batch of earlier trades (Archer's when its stream connects, or this market's from before
+      // the server's own record): merge without duplicates.
       es.addEventListener('trades', (e) => {
         const batch = JSON.parse(e.data);
         setTrades(ts => {

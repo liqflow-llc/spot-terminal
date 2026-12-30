@@ -42,6 +42,12 @@ export function formatTime(ms) {
   return new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
 }
 
+/** For a list of trades: the time if it was today, else the date. */
+export function formatTradeTime(ms) {
+  const d = new Date(ms);
+  return d.toDateString() === new Date().toDateString() ? formatTime(ms) : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
 export function formatDateTime(ms) {
   if (ms == null) return '—';
   const d = new Date(ms);

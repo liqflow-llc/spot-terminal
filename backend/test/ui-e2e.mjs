@@ -156,6 +156,16 @@ try {
     step('The filled order asks for a withdraw, which moves the proceeds to the wallet');
     await page.waitForFunction(() => document.querySelector('.ap-table')?.textContent.includes('Filled · withdraw'), { timeout: 60000 });
     await shot('2-filled');
+    // The trade is in the market's list, and under My trades as the user's own sale.
+    const tradeRows = () => page.$$eval('.tr-row', els => els.map(el => ({ text: el.textContent, sell: !!el.querySelector('.ask'), title: el.title })));
+    await page.waitForSelector('.tr-row', { timeout: 20000 });
+    const all = await tradeRows();
+    if (all.length !== 1 || all[0].sell) throw new Error(`market trades should show the taker's buy: ${JSON.stringify(all)}`);
+    await clickText('.area-trades .tab', 'My trades');
+    await page.waitForFunction(() => document.querySelector('.tr-row .ask'), { timeout: 20000 });
+    const own = await tradeRows();
+    if (own.length !== 1 || !/^Sold /.test(own[0].title) || !/ for 25 /.test(own[0].title)) throw new Error(`my trades should show the sale for 25: ${JSON.stringify(own)}`);
+    await clickText('.area-trades .tab', 'Market trades');
     await clickText('.ap-actions button', 'Withdraw');
     await page.waitForFunction(() => [...document.querySelectorAll('.toast-title')].some(t => t.textContent.includes('Withdrawn to wallet')), { timeout: 60000 });
     const quoteAfter = BigInt((await connection.getTokenAccountBalance(spl.getAssociatedTokenAddressSync(QUOTE, user.publicKey))).value.amount);
