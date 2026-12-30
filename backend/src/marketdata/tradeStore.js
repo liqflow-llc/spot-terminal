@@ -30,6 +30,7 @@ export class TradeStore extends EventEmitter {
         this.minQuote = minQuote;
         this.trades = new Map();  // market -> newest-first trades
         this.candles = new Map(); // market -> Map(minuteStartSec -> [o, h, l, c, vBase])
+        this.savedLast = new Map(); // market -> last price before this server started
         this.gtCache = new Map();
         this.load();
         setInterval(() => this.save(), SAVE_EVERY_MS).unref();
@@ -71,7 +72,7 @@ export class TradeStore extends EventEmitter {
     /** Last trade price and 24h stats from our own data (null fields when we have none). */
     stats(market) {
         const series = this.candles.get(market);
-        const last = this.trades.get(market)?.[0]?.price ?? null;
+        const last = this.trades.get(market)?.[0]?.price ?? this.savedLast.get(market) ?? null;
         if (!series) return { last, open24h: null, high24h: null, low24h: null, volume24hBase: null, coverageHours: 0 };
         const since = Date.now() / 1000 - 86400;
         let open = null, high = -Infinity, low = Infinity, vol = 0, firstTs = Infinity;
@@ -165,6 +166,7 @@ export class TradeStore extends EventEmitter {
                 const clean = sanitizeCandles(rows);
                 dropped += rows.length - clean.length;
                 this.candles.set(market, new Map(clean));
+                if (clean.length) this.savedLast.set(market, clean.at(-1)[1][3]);
             }
             if (dropped) log.warn('trades', 'dropped_outlier_candles', { candles: dropped });
             log.info('trades', 'candles_loaded', { markets: this.candles.size });

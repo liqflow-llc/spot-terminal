@@ -420,10 +420,16 @@ function groupPairs(list) {
     });
 }
 
+// A market is listed while it has orders, and for a day after it traded: one whose only order just
+// filled would otherwise vanish from the list.
+const LISTED_VOLUME_USD = 1;
+const inUse = (view) => view.orders > 0 || view.volume24hUsd >= LISTED_VOLUME_USD;
+const isActive = (s) => s.bidCount + s.askCount > 0
+    || ((s.volume24hAtoms > 0 || gecko.get(s.address)?.volume24hUsd > 0) && inUse(marketView(s)));
+
 app.get('/api/markets', (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const limit = Math.min(500, Number(req.query.limit) || 200);
-    // Empty markets only show up when searched for by exact mint or address (e.g. one just created).
     const exactHit = (s) => q && (s.baseMint === req.query.q || s.quoteMint === req.query.q || s.address === req.query.q);
     // ?addresses=a,b,c: exactly those markets (favourites), whatever their activity.
     if (req.query.addresses) {
@@ -439,9 +445,11 @@ app.get('/api/markets', (req, res) => {
         if (exactHit(s)) return true;
         const t = registry.get(s.baseMint);
         if (!t?.verified) return false;
+        // Typed as a pair ("JupSOL/JitoSOL").
+        if (q.includes('/') && `${t.symbol}/${registry.display(s.quoteMint).symbol}`.toLowerCase().includes(q)) return true;
         return (t.symbol || '').toLowerCase().includes(q) || (t.name || '').toLowerCase().includes(q);
     };
-    let list = markets.allSummaries().filter(s => s.bidCount + s.askCount > 0 || searchedEmpty(s)).map(marketView);
+    let list = markets.allSummaries().filter(s => isActive(s) || searchedEmpty(s)).map(marketView);
     if (q) {
         list = list.filter(m => m.symbol.toLowerCase().includes(q) || (m.base.name || '').toLowerCase().includes(q)
             || m.base.mint === req.query.q || m.quote.mint === req.query.q || m.address === req.query.q);
@@ -456,7 +464,7 @@ app.get('/api/markets', (req, res) => {
     const exact = (m) => Number(!!q && (m.base.symbol.toLowerCase() === q || m.base.mint === req.query.q));
     const rank = (a, b) =>
         (exact(b) - exact(a)) ||
-        (Number(b.orders > 0) - Number(a.orders > 0)) ||
+        (Number(inUse(b)) - Number(inUse(a))) ||
         (Number(b.base.verified && b.quote.verified) - Number(a.base.verified && a.quote.verified)) ||
         ((b.volume24hUsd ?? 0) - (a.volume24hUsd ?? 0)) || (b.orders - a.orders);
     list.sort(rank);
@@ -880,7 +888,7 @@ async function walletTokenBalances(walletPk, mints, decimals) {
 
 // Tokens the wallet holds (or has in open sell orders) that have a Manifest market, worth at
 // least HOLDING_MIN_USD, with their pairs grouped as in /api/markets, so the market picker can
-// list them first.
+// list them first: each token's busiest pairs, and any the wallet has used here, even if empty now.
 const HOLDING_MIN_USD = 10;
 const HOLDING_PAIRS = 3;
 const holdingsCache = new Map(); // wallet -> { at, body }
@@ -911,8 +919,9 @@ app.get('/api/wallet/holdings', rateLimit('account', 40, 60_000), async (req, re
                 if (left > 0) amounts.set(o.baseMint, (amounts.get(o.baseMint) || 0) + left);
             }
         }
-        // Only tokens that are the base of an active market can be listed.
-        const active = markets.allSummaries().filter(s => s.bidCount + s.askCount > 0 && amounts.has(s.baseMint));
+        const used = new Set([...seatMarkets(walletPk), ...orderStore.forWallet(wallet).map(o => o.market)]);
+        // Only tokens that are the base of a listed market can be shown.
+        const active = markets.allSummaries().filter(s => amounts.has(s.baseMint) && (used.has(s.address) || isActive(s)));
         const held = [...new Set(active.map(s => s.baseMint))];
         const prices = held.length ? await registry.getPrices(held) : {};
         const holdings = held
@@ -922,7 +931,8 @@ app.get('/api/wallet/holdings', rateLimit('account', 40, 60_000), async (req, re
         const byMint = new Map(holdings.map(h => [h.mint, h]));
         const pairs = groupPairs(active.filter(s => byMint.has(s.baseMint)).map(marketView)
             .sort((a, b) => (b.volume24hUsd ?? 0) - (a.volume24hUsd ?? 0)));
-        const marketsOut = holdings.flatMap(h => pairs.filter(p => p.base.mint === h.mint).slice(0, HOLDING_PAIRS)
+        const marketsOut = holdings.flatMap(h => pairs.filter(p => p.base.mint === h.mint)
+            .filter((p, i) => i < HOLDING_PAIRS || p.pairMarkets.some(a => used.has(a)))
             .map(p => ({ ...p, held: { amount: h.amount, usd: h.usd } })));
         const body = { holdings, markets: marketsOut };
         holdingsCache.set(wallet, { at: Date.now(), body });

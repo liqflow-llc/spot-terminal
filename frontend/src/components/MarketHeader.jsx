@@ -172,7 +172,8 @@ function MarketSelector({ market }) {
   const matches = (m) => (!quoteFilter.mint || m.quote.mint === quoteFilter.mint)
     && (!!q || !quoteFilter.category || !m.category || m.category === quoteFilter.category)
     && (!q || list.some(x => samePair(x, m)) || m.symbol.toLowerCase().includes(q));
-  const heldMatches = list ? heldList.filter(matches) : [];
+  // LSTs and stocks you hold show on All, SOL and USDC too, not only on their own tabs.
+  const heldMatches = list ? heldList.filter(m => matches(quoteFilter.category === 'token' && m.category !== 'stable' ? { ...m, category: null } : m)) : [];
   const isHeld = (m) => heldMatches.some(h => samePair(h, m));
   const favMatches = [];
   for (const f of list ? favList.filter(m => isFavorite(m.address) && matches(m)) : []) {
@@ -246,7 +247,7 @@ function MarketSelector({ market }) {
                   <TokenIcon token={m.base} size={18} />
                   <span>{m.base.symbol}<span className="muted">/{m.quote.symbol}</span></span>
                   {m.base.verified && m.quote.verified && <span className="verified" title="Both tokens verified by Jupiter">✓</span>}
-                  {m.orders === 0 && <span className="selector-tag" title="No orders on this market yet">empty</span>}
+                  {m.orders === 0 && <span className="selector-tag" title="No orders on this market right now">empty</span>}
                   {m.marketCount > 1 && (
                     <span className="selector-tag" title={`${m.marketCount} Manifest order books trade this pair (anyone can open one). The trade page combines the busiest.`}>×{m.marketCount}</span>
                   )}
