@@ -206,6 +206,7 @@ and localnet-e2e reconciles the tax ledger against what SpotTerminal holds on ch
 
 ```bash
 cd backend && node test/tax-exports.test.mjs
+cd backend && node test/match-fills.test.mjs  # My trades and Market trades show the same trade at the same time
 cd backend && node test/trade-store.test.mjs  # the trades list: kept across a restart, earlier trades filled in once
 cd backend && node test/real-chart.test.mjs   # the real-trades chart: dust, the price through SOL, collecting history
 cd backend && node test/real-pools.test.mjs   # the same for every other market: which pools, how they combine

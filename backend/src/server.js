@@ -19,6 +19,7 @@ import { aggregateBook, ordersAt } from './marketdata/aggregate.js';
 import { GeckoStats } from './marketdata/geckoStats.js';
 import { AmmChart } from './marketdata/ammChart.js';
 import { RealChart } from './marketdata/realChart.js';
+import { matchFills } from './marketdata/matchFills.js';
 import { RealPools, pickCollected } from './marketdata/realPools.js';
 import { errorDetail, log, short, takeProblemCounts } from './log.js';
 import { takeRpcStats } from './rpcStats.js';
@@ -955,9 +956,14 @@ function walletTrades(wallet, s) {
     const d = deriveHistory(h.items, { markets, wallet, fills: h.fills, decimals: m => registry.display(m).decimals, symbol: () => '' });
     const recorded = new Set(orderStore.forWallet(wallet).filter(o => o.sequenceNumber).map(o => `${o.market}:${o.sequenceNumber}`));
     const decimals = { [s.baseMint]: s.baseDecimals, [s.quoteMint]: s.quoteDecimals };
+    const fills = new Map(); // market (null: read from the chain) -> fills
+    for (const { at, market = null, trade: t } of taxEntries(wallet).entries) {
+        if (!t || !(t.baseMint in decimals)) continue;
+        if (!fills.has(market)) fills.set(market, []);
+        fills.get(market).push({ ...t, time: at, size: Number(t.baseAtoms) / 10 ** decimals[t.baseMint] });
+    }
     const all = [
-        ...taxEntries(wallet).entries.filter(e => e.trade && e.trade.baseMint in decimals)
-            .map(({ at, trade: t }) => ({ ...t, time: at, size: Number(t.baseAtoms) / 10 ** decimals[t.baseMint] })),
+        ...[...fills].flatMap(([market, list]) => (market ? matchFills(list, trades.recentTrades(market, Infinity)) : list)),
         ...d.orders.filter(o => o.app !== 'SpotTerminal' && o.filled > 0 && !recorded.has(`${o.market}:${o.sequenceNumber}`))
             .map(o => ({ ...o, time: o.closedAt ?? o.createdAt, size: o.filled, signature: null })),
         ...d.trades.map((t) => {
