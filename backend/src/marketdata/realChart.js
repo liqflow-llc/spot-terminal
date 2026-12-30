@@ -4,8 +4,8 @@
 // The all-DEX chart divides two USD prices that Jupiter updates at different moments, so on a pair
 // that barely moves (two liquid staking tokens) most of its swings never traded: SOL moved between
 // the two updates. The pair's own pools are accurate but miss most of the flow, because someone
-// buying JupSOL usually starts from SOL or USDC and passes through JitoSOL (every fill of a 2,000
-// JupSOL order on December 30, 2026 was such a route). So this chart combines, minute by minute:
+// buying JupSOL usually starts from SOL or USDC and passes through JitoSOL. So this chart combines,
+// minute by minute:
 //   - trades in the pair's own pools, and on its Manifest markets;
 //   - the price implied by the two SOL legs: the base token's SOL pool divided by the quote token's.
 //     Below it, SOL -> quote -> your order is the cheapest way to buy the base token.
