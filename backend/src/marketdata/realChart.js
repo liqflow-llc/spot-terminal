@@ -52,6 +52,7 @@ const REFRESH_VIEWED_MS = 10 * 60_000;
 const REFRESH_IDLE_MS = 3 * 3600_000; // often enough that one page covers the gap
 const VIEWED_FOR_MS = 3600_000;
 const LIVE_TTL_MS = 15_000;
+const SAVE_MS = 60_000;
 const BOOK_MS = 5_000;                // how often the pair's best Manifest prices are noted
 const MAX_GAP_PAGES = 45;
 const HISTORY_PAGES_PER_TICK = 5;
@@ -160,6 +161,8 @@ export class RealChart {
         run();
         setInterval(run, TICK_MS).unref();
         setInterval(() => { for (const [key, pair] of Object.entries(PAIRS)) this.recordBook(key, pair); }, BOOK_MS).unref();
+        // On its own clock: collecting can wait minutes for its turn, and a restart must not lose the book.
+        setInterval(() => { if (this.version !== this.savedVersion) this.save(); }, SAVE_MS).unref();
     }
 
     async pairOf(market) {
@@ -349,6 +352,7 @@ export class RealChart {
             fs.mkdirSync(path.dirname(this.file), { recursive: true });
             fs.writeFileSync(`${this.file}.tmp`, JSON.stringify(out));
             fs.renameSync(`${this.file}.tmp`, this.file);
+            this.savedVersion = this.version;
         } catch (err) {
             log.warn('real-chart', 'save_failed', { msg: err.message });
         }

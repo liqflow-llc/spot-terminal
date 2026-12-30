@@ -207,6 +207,7 @@ and localnet-e2e reconciles the tax ledger against what SpotTerminal holds on ch
 ```bash
 cd backend && node test/tax-exports.test.mjs
 cd backend && node test/real-chart.test.mjs   # the real-trades chart: dust, the price through SOL, collecting history
+cd backend && node test/gecko-queue.test.mjs  # the shared price-data queue: charts first, background work never starved
 cd backend && node test/near-claim.test.mjs   # when the keeper counts an order as filled, and older orders' payouts
 ```
 
