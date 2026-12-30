@@ -6,3 +6,6 @@
 .settle-table td + td { padding-left: 12px; }
 .settle-table .r { text-align: right; }
 .settle-table tfoot td { font-weight: 600; }
+.settle-pick { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+.settle-pick input { margin: 2px 0 0; accent-color: var(--accent); }
+.settle-table .skipped { color: var(--muted); }

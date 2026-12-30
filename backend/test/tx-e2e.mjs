@@ -429,6 +429,26 @@ await test('Collect all: one market fails, the other is still collected, and the
     await submit(await service.prepareCancel({ wallet, orderId: left.id }));
 });
 
+await test('Collect all: only the chosen markets are collected, the others stay to collect later', async () => {
+    const a = await placeOrder({ market: mBQ, side: 'sell', price: '1.9', size: '1' });
+    const b = await placeOrder({ market: mBQ2, side: 'sell', price: '1.9', size: '2' });
+    await takerBuys(mBQ, 1_900_000n);
+    await takerBuys(mBQ2, 3_800_000n);
+    await waitFor(() => [a, b].every(o => store.get(o.id).status === 'unclaimed'), 'both fills noticed');
+    await expectUserError(service.prepareCollectAll({ wallet, markets: [] }), /nothing to collect/);
+    await expectUserError(service.prepareCollectAll({ wallet, markets: mBQ }), /Invalid markets/);
+    const q0 = await quoteBalance();
+    const prepared = await service.prepareCollectAll({ wallet, markets: [mBQ2] });
+    assert.equal(prepared.transactions.length, 1);
+    assert.deepEqual(prepared.summary.markets.map(m => [m.market, m.quote.amount]), [[mBQ2, 3.8]]);
+    await submit(prepared);
+    assert.equal(await quoteBalance() - q0, 3_800_000n);
+    assert.deepEqual([store.get(a.id).status, store.get(b.id).status], ['unclaimed', 'claimed']);
+    assert.deepEqual(service.collectTargets(maker.publicKey).map(t => t.market), [mBQ]);
+    await submit(await service.prepareCollectAll({ wallet }));
+    assert.equal(await quoteBalance() - q0, 5_700_000n);
+});
+
 await test('Collect all: an order filled all but a sliver is closed and all of it arrives', async () => {
     const order = await placeOrder({ market: mBQ, side: 'sell', price: '1.8', size: '1000' });
     await takerBuys(mBQ, 1_799_100_000n); // 999.5 of 1000

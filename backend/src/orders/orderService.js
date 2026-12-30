@@ -1540,10 +1540,11 @@ export class OrderService {
         return targets;
     }
 
-    /** Collect everything collectTargets() finds, in one approval. */
-    async prepareCollectAll({ wallet }) {
+    /** Collect everything collectTargets() finds, or only what's in `markets`, in one approval. */
+    async prepareCollectAll({ wallet, markets = null }) {
         const walletPk = parseWallet(wallet);
-        const targets = this.collectTargets(walletPk, this.onBooks(walletPk));
+        if (markets != null && !Array.isArray(markets)) throw new UserError('Invalid markets');
+        const targets = this.collectTargets(walletPk, this.onBooks(walletPk)).filter(t => !markets || markets.includes(t.market));
         return this.prepareMarkets(walletPk, targets, { kind: 'collectAll', title: 'Collect all', nothing: 'There is nothing to collect right now.' });
     }
 

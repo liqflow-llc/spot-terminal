@@ -46,7 +46,7 @@ half a minute; nothing is signed in advance or kept for later.
   placing any order on that market.
 - **Partial fills** can be withdrawn while the order keeps resting. An order filled all but a sliver
   nobody will take offers Collect, which cancels the rest and moves everything to the wallet.
-- **Collect all** (Open orders) does that for every market at once: it lists what will arrive, then sends
+- **Collect all** (Open orders) does that for every market at once: it lists what will arrive, with a tick box per market, then sends
   one transaction per market under a single approval. Expired orders and slivers are closed; orders still
   trading are left alone. A fill is only offered once the order is known to have filled, by the same check
   that records it (`orders/keeper.js`), so what's collected and what's in the history can't disagree.

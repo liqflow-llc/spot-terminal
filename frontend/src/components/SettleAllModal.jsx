@@ -47,6 +47,7 @@ const MODES = {
 
 /**
  * Collect all / Cancel all: shows exactly what will happen, then does it in one approval.
+ * Collecting from several markets, each can be unticked to leave it where it is.
  * `market`: only this market's orders (cancel).
  */
 export default function SettleAllModal({ mode, wallet, market = null, onClose, onDone }) {
@@ -56,12 +57,14 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
   const [prepared, setPrepared] = useState(null);
   const [step, setStep] = useState('loading'); // loading | ready | signing
   const [error, setError] = useState(null);
+  const [skipped, setSkipped] = useState(() => new Set()); // markets the user unticked (collect)
   const held = useRef(null); // the prepared request the server is holding for us
+  const cancelling = mode === 'cancel';
 
-  const prepare = async () => {
+  const prepare = async (only = null) => {
     release(held.current);
     held.current = null;
-    const next = await postJSON(text.url, { wallet, ...(market ? { market } : {}) });
+    const next = await postJSON(text.url, { wallet, ...(market ? { market } : {}), ...(only ? { markets: only } : {}) });
     held.current = next;
     return next;
   };
@@ -76,6 +79,14 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const markets = prepared?.summary.markets || [];
+  const picked = markets.filter(m => !skipped.has(m.market));
+  const toggle = (address) => setSkipped((s) => {
+    const next = new Set(s);
+    if (!next.delete(address)) next.add(address);
+    return next;
+  });
+
   const close = () => { release(held.current); onClose(); };
 
   async function confirm() {
@@ -84,9 +95,17 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
     try {
       // Prepared again on the click: a transaction only lives about half a minute, and reading
       // this dialog uses that up. If it's no longer what was shown, ask again.
-      const next = await prepare();
-      setPrepared(next);
-      if (prepared && text.needsLook(prepared.summary.markets, next.summary.markets)) {
+      const next = await prepare(prepared && !cancelling ? picked.map(m => m.market) : null);
+      // Only the ticked markets were prepared: the unticked ones stay listed, to tick again.
+      setPrepared(prepared && !cancelling ? {
+        ...next,
+        summary: {
+          ...next.summary,
+          later: prepared.summary.later,
+          markets: markets.flatMap(m => (skipped.has(m.market) ? m : next.summary.markets.find(n => n.market === m.market) || [])),
+        },
+      } : next);
+      if (prepared && text.needsLook(picked, next.summary.markets)) {
         setError(text.changed);
         return;
       }
@@ -113,10 +132,8 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
     }
   }
 
-  const markets = prepared?.summary.markets || [];
   const later = prepared?.summary.later;
   const signing = step === 'signing';
-  const cancelling = mode === 'cancel';
   const orderCount = markets.reduce((n, m) => n + m.orders.length, 0);
   return (
     <Modal
@@ -125,7 +142,7 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
       actions={(
         <>
           <button type="button" className="btn" disabled={signing} onClick={close}>Close</button>
-          <button type="button" className="btn primary" disabled={step !== 'ready'} onClick={confirm}>
+          <button type="button" className="btn primary" disabled={step !== 'ready' || (markets.length > 0 && !picked.length)} onClick={confirm}>
             {signing ? (prepared ? 'Approve in your wallet…' : 'Checking…') : error ? 'Try again' : text.button}
           </button>
         </>
@@ -160,12 +177,22 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
                   {markets.map((m) => {
                     const expired = m.orders.filter(o => o.status === 'expired').length;
                     const slivers = m.orders.length - expired;
+                    const what = (
+                      <div>
+                        {m.symbol}
+                        {expired > 0 && <div className="muted small">Closes {plural(expired, 'expired order')}</div>}
+                        {slivers > 0 && <div className="muted small">Closes {plural(slivers, 'order')} with too little left to fill</div>}
+                      </div>
+                    );
                     return (
-                      <tr key={m.market}>
+                      <tr key={m.market} className={skipped.has(m.market) ? 'skipped' : undefined}>
                         <td>
-                          {m.symbol}
-                          {expired > 0 && <div className="muted small">Closes {plural(expired, 'expired order')}</div>}
-                          {slivers > 0 && <div className="muted small">Closes {plural(slivers, 'order')} with too little left to fill</div>}
+                          {markets.length > 1 ? (
+                            <label className="settle-pick">
+                              <input type="checkbox" checked={!skipped.has(m.market)} disabled={signing} onChange={() => toggle(m.market)} />
+                              {what}
+                            </label>
+                          ) : what}
                         </td>
                         <td className="r num">{sides(m).map(t => <div key={t.mint}>{formatAmount(t.amount)} {t.symbol}</div>)}</td>
                       </tr>
@@ -175,14 +202,15 @@ export default function SettleAllModal({ mode, wallet, market = null, onClose, o
               )}
               {(cancelling || markets.length > 1) && (
                 <tfoot>
-                  <tr><td>Total</td><td className="r num">{totals(markets).map(t => <div key={t.mint}>{formatAmount(t.amount)} {t.symbol}</div>)}</td></tr>
+                  <tr><td>Total</td><td className="r num">{picked.length ? totals(picked).map(t => <div key={t.mint}>{formatAmount(t.amount)} {t.symbol}</div>) : 'Nothing selected'}</td></tr>
                 </tfoot>
               )}
             </table>
           </div>
           <p className="muted small">
-            One approval{markets.length > 1 ? ` for ${markets.length} transactions` : ''}, plus Solana&apos;s network fee.
+            One approval{picked.length > 1 ? ` for ${picked.length} transactions` : ''}, plus Solana&apos;s network fee.
             {cancelling ? ' Includes anything already filled on these markets.' : ' Your other open orders stay on the book.'}
+            {picked.length < markets.length && ' What you leave unticked stays in its market to collect later.'}
             {later?.markets > 0 && ` ${text.later(later)}`}
           </p>
         </>
