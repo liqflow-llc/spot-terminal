@@ -28,7 +28,7 @@ const look = (theme) => {
 const toCandle = (b) => ({ time: Math.floor(b.time / 1000), open: b.open, high: b.high, low: b.low, close: b.close });
 const toVolume = (b) => ({ time: Math.floor(b.time / 1000), value: b.volume || 0, color: b.close >= b.open ? `${UP}66` : `${DOWN}66` });
 
-export default function LightweightChart({ address, ammOnly = false, realChart = false, onTrade, orders = [] }) {
+export default function LightweightChart({ address, ammOnly = false, onTrade, orders = [] }) {
   const boxRef = useRef(null);
   const chartRef = useRef(null);
   const candlesRef = useRef(null);
@@ -42,7 +42,7 @@ export default function LightweightChart({ address, ammOnly = false, realChart =
   const [status, setStatus] = useState('loading'); // loading | ready | empty | error
   const [label, setLabel] = useState('');
 
-  const source = ammOnly || (chosen === 'real' && !realChart) ? 'amm' : chosen;
+  const source = ammOnly && chosen === 'manifest' ? 'amm' : chosen;
   const ticker = tickerFor(address, source);
 
   useEffect(() => {
@@ -121,15 +121,9 @@ export default function LightweightChart({ address, ammOnly = false, realChart =
           <button key={id} type="button" className={`lw-btn ${resolution === id ? 'active' : ''}`} onClick={() => setResolution(id)}>{text}</button>
         ))}
         <span className="lw-sep" />
-        {ammOnly ? (
-          <span className="lw-btn active" title="No Manifest market for this pair yet">All DEXs</span>
-        ) : (
-          <>
-            <button type="button" className={`lw-btn ${source === 'manifest' ? 'active' : ''}`} onClick={() => setChosen('manifest')} title="Trades on the order book your limit orders rest on">Manifest</button>
-            <button type="button" className={`lw-btn ${source === 'amm' ? 'active' : ''}`} onClick={() => setChosen('amm')} title="The price of this pair across every Solana DEX (Jupiter)">All DEXs</button>
-            {realChart && <button type="button" className={`lw-btn ${source === 'real' ? 'active' : ''}`} onClick={() => setChosen('real')} title="What this pair really traded at: its own pools and Manifest, plus the price through SOL (how most buyers arrive). No USD prices, no dust trades.">Real trades</button>}
-          </>
-        )}
+        {!ammOnly && <button type="button" className={`lw-btn ${source === 'manifest' ? 'active' : ''}`} onClick={() => setChosen('manifest')} title="Trades on the order book your limit orders rest on">Manifest</button>}
+        <button type="button" className={`lw-btn ${source === 'amm' ? 'active' : ''}`} onClick={() => setChosen('amm')} title={`The price of this pair across every Solana DEX (Jupiter)${ammOnly ? '. No Manifest market for this pair yet' : ''}`}>All DEXs</button>
+        <button type="button" className={`lw-btn ${source === 'real' ? 'active' : ''}`} onClick={() => setChosen('real')} title="What this pair really traded at: the trades in its busiest pools (most coins trade against SOL) and on Manifest, without dust. A price worked out through another coin stays inside Manifest's bid and ask.">Real trades</button>
         {/* The source's detail ("every Solana pool (Jupiter)"); the Manifest button already says Manifest. */}
         {label && label !== 'Manifest' && <span className="lw-label muted">{label.replace(/^(All DEXs|Real trades) · /, '')}</span>}
       </div>

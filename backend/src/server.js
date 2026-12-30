@@ -19,6 +19,7 @@ import { aggregateBook, ordersAt } from './marketdata/aggregate.js';
 import { GeckoStats } from './marketdata/geckoStats.js';
 import { AmmChart } from './marketdata/ammChart.js';
 import { RealChart } from './marketdata/realChart.js';
+import { RealPools, pickCollected } from './marketdata/realPools.js';
 import { errorDetail, log, short, takeProblemCounts } from './log.js';
 import { takeRpcStats } from './rpcStats.js';
 import { startLogRotation } from './logRotate.js';
@@ -137,13 +138,40 @@ function pairBookTop(baseMint, quoteMint, minTokens) {
     };
     return { bid: top(bids.sort((a, b) => b[0] - a[0])), ask: top(asks.sort((a, b) => a[0] - b[0])) };
 }
+/** Our own record of a pair's Manifest trades: [[minute, high, low, close, volume]]. */
+const manifestMinutes = (baseMint, quoteMint) => markets.marketsForPair(baseMint, quoteMint)
+    .filter(m => m.baseMint === baseMint)
+    .flatMap(m => [...(trades.candles.get(m.address) || [])].map(([t, [, h, l, c, v]]) => [t, h, l, c, v]));
+/** Pairs that move by hundredths of a percent: 'lst' (staked SOLs, or one against SOL), 'same' (two versions of one asset), or null. */
+function barelyMoves(s) {
+    const [base, quote] = [registry.display(s.baseMint), registry.display(s.quoteMint)];
+    const staked = (t, mint) => t.kind === 'lst' || mint === SOL_MINT_ADDRESS;
+    if (staked(base, s.baseMint) && staked(quote, s.quoteMint)) return 'lst';
+    const same = base.usdPrice > 0 && quote.usdPrice > 0 && Math.abs(base.usdPrice / quote.usdPrice - 1) < 0.03;
+    return same && (base.kind === 'stable') === (quote.kind === 'stable') ? 'same' : null;
+}
+const usdPrice = async (mint) => (await registry.getPrices([mint]))[mint] ?? null;
 const realChart = new RealChart({
     summary: resolveMarket,
-    manifestMinutes: (baseMint, quoteMint) => markets.marketsForPair(baseMint, quoteMint)
-        .filter(m => m.baseMint === baseMint)
-        .flatMap(m => [...(trades.candles.get(m.address) || [])].map(([t, [, h, l, c, v]]) => [t, h, l, c, v])),
+    manifestMinutes,
     book: pairBookTop,
     jupiter: (path) => registry.jupFetch(path),
+    pools: new RealPools({
+        poolsFor: (mint) => ammChart.poolsFor(mint),
+        ohlcv: (...args) => ammChart.ohlcv(...args),
+        manifestMinutes, book: pairBookTop, usdPrice,
+    }),
+    collect: async (s) => {
+        const kind = barelyMoves(s);
+        if (!kind) return null;
+        const pair = await pickCollected(s, kind, (mint) => ammChart.poolsFor(mint), await usdPrice(s.baseMint));
+        return pair && (pair.direct.length || pair.baseLeg) ? pair : null;
+    },
+    mid: async (market) => {
+        const s = await resolveMarket(market);
+        const quoteUsd = s && await usdPrice(s.quoteMint);
+        return quoteUsd > 0 ? swapMidPrice(s, quoteUsd) : null;
+    },
 });
 realChart.start();
 const ledger = new Ledger(); // what moved into / out of SpotTerminal, for the tax exports
@@ -302,7 +330,6 @@ function marketView(s, { withHiLo = false } = {}) {
         venue: s.venue,
         symbol: `${base.symbol}/${quote.symbol}`,
         category: marketCategory(base, quote, s.baseMint),
-        realChart: RealChart.supports(s.baseMint, s.quoteMint), // has the "Real trades" chart
         base: { mint: s.baseMint, symbol: base.symbol, name: base.name, icon: base.icon, decimals: s.baseDecimals, verified: base.verified, usdPrice: base.usdPrice, mcap: base.mcap },
         quote: { mint: s.quoteMint, symbol: quote.symbol, name: quote.name, icon: quote.icon, decimals: s.quoteDecimals, verified: quote.verified, usdPrice: quote.usdPrice },
         bestBid: s.bestBid,
@@ -583,14 +610,14 @@ app.get('/api/markets/:address/amm-candles', rateLimit('candles', 60, 60_000), a
     }
 });
 
-// The "Real trades" chart (marketdata/realChart.js): direct trades plus the price through SOL.
+// The "Real trades" chart (marketdata/realChart.js, realPools.js): direct trades plus the price through SOL.
 app.get('/api/markets/:address/real-candles', rateLimit('candles', 60, 60_000), async (req, res) => {
     if (!await requireMarketOrPair(req, res)) return;
     const { resolution, from, to } = req.query;
     const countBack = Math.min(1000, Math.max(0, Number(req.query.countBack) || 0));
     try {
         const bars = await realChart.bars(req.params.address, resolution, Number(from), Number(to), countBack);
-        if (!bars) return res.status(404).json({ error: 'This pair has no real-trades chart.' });
+        if (!bars) return res.status(404).json({ error: 'Market not found' });
         res.json({ bars });
     } catch (err) {
         log.warn('real-chart', 'candles_failed', { market: short(req.params.address), msg: err.message });

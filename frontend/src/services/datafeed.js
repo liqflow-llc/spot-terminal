@@ -5,7 +5,7 @@
 //    most active pool as a fallback), from /api/markets/:address/amm-candles, live-ticked from
 //    Jupiter's market price.
 //  - "<address>~real": what the pair really traded at, directly or through SOL (backend
-//    marketdata/realChart.js; only markets with `realChart`), from /real-candles, live-ticked from
+//    marketdata/realChart.js and realPools.js), from /real-candles, live-ticked from
 //    the middle of Jupiter's buy and sell quotes (/real-price).
 import { getJSON } from './api';
 import { priceDecimals } from '../utils/format';
@@ -56,7 +56,7 @@ export function createDatafeed(subscribeTrades) {
           ]) : null,
         ]);
         const decimals = priceDecimals(reference || (m.last ?? m.bestBid ?? m.bestAsk));
-        let exchange = real ? 'Real trades · direct and through SOL' : 'Manifest';
+        let exchange = real ? 'Real trades · direct and through SOL or USDC' : 'Manifest';
         if (amm) {
           // The pool only names the chart: don't hold the chart up on a slow lookup (GeckoTerminal is
           // rate limited, and TradingView gives up on a symbol that takes too long to resolve).

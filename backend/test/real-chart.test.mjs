@@ -82,9 +82,9 @@ assert.ok(hourly.length >= 95, `no hours missing (${hourly.length})`);
 // Our own Manifest trades count as direct trades.
 const own = make({ manifestMinutes: () => [[now, 1.01, 1.01, 1.01, 0.1]] });
 near((await own.bars('m', '1', now, now + 60)).at(-1).high, 1.01, 'a Manifest fill sets the high');
-assert.equal(await own.bars('other', '60', 0, now), null, 'other pairs have no such chart');
-assert.equal(RealChart.supports(BASE, QUOTE), true);
-assert.equal(RealChart.supports(QUOTE, BASE), false);
+const elsewhere = make({ pools: { books: new Map(), bars: async (market, resolution) => [{ time: 5000, resolution }] }, mid: async () => 1.2, book: () => ({ bid: null, ask: 1.1 }) });
+assert.deepEqual(await elsewhere.bars('other', '60', 0, now), [{ time: 5000, resolution: '60' }], 'a pair not collected here comes from its pools');
+assert.equal(await elsewhere.livePrice('other'), 1.1, 'and its live price is held at the ask too');
 assert.equal(await own.livePrice('m'), null, 'no live price when Jupiter is down');
 const quoting = make({ jupiter: async (p) => (p.includes(`inputMint=${QUOTE}`) ? { inAmount: '10000000000', outAmount: '10750000000' } : { inAmount: '10750000000', outAmount: '9998000000' }) });
 near(await quoting.livePrice('m'), Math.sqrt((10 / 10.75) * (9.998 / 10.75)), 'the middle of buying and selling');
@@ -107,6 +107,31 @@ booked.recordBook(key, pair, now * 1000 + 10000);
 ask = 0.931;
 booked.recordBook(key, pair, now * 1000 + 15000);
 assert.deepEqual(row(now), [now, null, null], 'gone for part of the minute');
+
+// A pair collected once its chart is opened: first candles at once, dust dropped, kept after a restart.
+const openFile = path.join(process.env.DATA_DIR, 'opened.json');
+const asked = [];
+const open = (extra = {}) => new RealChart({
+    summary, file: openFile, jupiter: async () => { throw new Error('down'); }, mid: async () => 0.5,
+    collect: async (s) => (s.baseMint === QUOTE ? { direct: [{ pool: 'P', token: QUOTE, id: `P|${QUOTE}` }], minTokens: 10 } : null),
+    fetchPage: async (url, { priority }) => {
+        asked.push(priority);
+        const before = Number(/before_timestamp=(\d+)/.exec(url)[1]);
+        return { data: { attributes: { ohlcv_list: [[now - 120, 1, 1, 1, 1, 50], [now - 60, 1, 9, 1, 9, 0.001]].filter(r => r[0] < before) } } };
+    },
+    ...extra,
+});
+const opened = open();
+const [a1, a2] = await Promise.all([opened.bars('other', '1', now - 3600, now + 60), opened.bars('other', '5', now - 3600, now + 60)]);
+assert.equal(Math.max(...a1.map(b => b.high)), 1, 'dust is dropped');
+assert.ok(a2.length === 1 && asked.length === 1 && asked[0] === 'high', 'two requests share one fetch, ahead of background work');
+await opened.tick();
+assert.equal(await opened.livePrice('other'), 0.5);
+opened.recordBook(`${QUOTE}|${BASE}`, { minTokens: 10 });
+opened.saveNotes();
+const reopened = open({ collect: async () => { throw new Error('already known'); } });
+assert.equal((await reopened.bars('other', '1', now - 3600, now + 60)).length, 1, 'still there after a restart');
+assert.ok(reopened.series.has(`book|${QUOTE}|${BASE}`), 'with its book');
 
 console.log('real chart: ok');
 process.exit(0);
