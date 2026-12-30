@@ -67,7 +67,7 @@ const SHOW_TRADES_KEY = 'spot.chartTrades'; // 'off': no arrows for the wallet's
 const savedShowTrades = () => { try { return localStorage.getItem(SHOW_TRADES_KEY) !== 'off'; } catch { return true; } };
 const LINE_STATUSES = new Set(['open', 'expired', 'placing', 'replacing']);
 
-export default function TradingViewChart({ address, ammOnly = false, realChart = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
+export default function TradingViewChart({ address, ammOnly = false, onTrade, orders = [], onCancelOrder, onMoveOrder }) {
   const containerRef = useRef(null);
   const widgetRef = useRef(null);
   const readyRef = useRef(false);
@@ -76,13 +76,11 @@ export default function TradingViewChart({ address, ammOnly = false, realChart =
   const shownRef = useRef(null);      // the market the chart was last told to show
   const [error, setError] = useState(null);
   // Which chart: the pair's price across every Solana DEX (the default), or the Manifest book's own
-  // trades, or (markets with `realChart`) what the pair really traded at by any route. Only the visitor's click changes it, never the market's data. A pair with no Manifest
-  // market (ammOnly) has only the all-DEX chart.
+  // trades, or what the pair really traded at by any route. Only the visitor's click changes it,
+  // never the market's data. A pair with no Manifest market (ammOnly) has no Manifest chart.
   const [chosenSource, setSource] = useState('amm');
-  const source = ammOnly || (chosenSource === 'real' && !realChart) ? 'amm' : chosenSource;
+  const source = ammOnly && chosenSource === 'manifest' ? 'amm' : chosenSource;
   const ticker = tickerFor(address, source);
-  const ammOnlyRef = useRef(ammOnly);
-  ammOnlyRef.current = ammOnly;
   const toggleRef = useRef(null);
   const tradesBtnRef = useRef(null);
   const [showTrades, setShowTrades] = useState(savedShowTrades);
@@ -131,7 +129,7 @@ export default function TradingViewChart({ address, ammOnly = false, realChart =
         btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.');
         btn.style.cursor = 'pointer';
         // Each name picks its own chart; clicking the one that's on, or between them, changes nothing.
-        btn.addEventListener('click', (e) => { const picked = e.target.closest?.('[data-source]')?.dataset.source; if (picked && !ammOnlyRef.current) setSource(picked); });
+        btn.addEventListener('click', (e) => { const picked = e.target.closest?.('[data-source]')?.dataset.source; if (picked) setSource(picked); });
         toggleRef.current = btn;
         const trades = widget.createButton({ align: 'left' });
         trades.style.cursor = 'pointer';
@@ -182,20 +180,19 @@ export default function TradingViewChart({ address, ammOnly = false, realChart =
     const btn = toggleRef.current;
     if (!btn) return;
     const on = 'font-weight:600;color:#4c8dff', off = 'opacity:.7';
+    const option = (id, text) => `<span data-source="${id}" style="${source === id ? on : off}">${text}</span>`;
+    const separator = '<span style="opacity:.5;padding:0 6px">|</span>';
+    const both = option('amm', 'All DEXs') + separator + option('real', 'Real trades');
+    const real = ' Real trades: what this pair really traded at: the trades in its busiest pools (most coins trade against SOL) and on Manifest, without dust. A price worked out through another coin stays inside Manifest\'s bid and ask.';
+    btn.style.cursor = 'pointer';
     if (ammOnly) {
-      btn.style.cursor = 'default';
-      btn.setAttribute('title', 'No Manifest market for this pair yet, so this is its price across every Solana DEX (Jupiter).');
-      btn.innerHTML = `<span style="${on}">All DEXs</span><span style="opacity:.6;padding-left:6px">· no Manifest market yet</span>`;
+      btn.setAttribute('title', 'No Manifest market for this pair yet. All DEXs: its price across every Solana DEX (Jupiter).' + real);
+      btn.innerHTML = both + '<span style="opacity:.6;padding-left:6px">· no Manifest market yet</span>';
       return;
     }
-    btn.style.cursor = 'pointer';
-    btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.'
-      + (realChart ? ' Real trades: what this pair really traded at: its own pools and Manifest, plus the price through SOL (how most buyers arrive). No USD prices, no dust trades.' : ''));
-    btn.innerHTML = `<span data-source="manifest" style="${source === 'manifest' ? on : off}">Manifest</span>`
-      + '<span style="opacity:.5;padding:0 6px">|</span>'
-      + `<span data-source="amm" style="${source === 'amm' ? on : off}">All DEXs</span>`
-      + (realChart ? `<span style="opacity:.5;padding:0 6px">|</span><span data-source="real" style="${source === 'real' ? on : off}">Real trades</span>` : '');
-  }, [source, ammOnly, realChart, ready]);
+    btn.setAttribute('title', 'Manifest: trades on the order book your limit orders rest on. All DEXs: the price of this pair across every Solana DEX (Jupiter), which can pass your limit price briefly without filling it.' + real);
+    btn.innerHTML = option('manifest', 'Manifest') + separator + both;
+  }, [source, ammOnly, ready]);
 
   // The switch for the arrows that mark the wallet's past trades; there once it has any here.
   const hasTrades = (orders || []).some(o => o.market === address && isFilled(o));
@@ -357,7 +354,7 @@ export default function TradingViewChart({ address, ammOnly = false, realChart =
     <div className="tv-wrap">
       {error ? (
         <Suspense fallback={<div className="tv-error"><span className="spinner" /></div>}>
-          <LightweightChart address={address} ammOnly={ammOnly} realChart={realChart} onTrade={onTrade} orders={orders} />
+          <LightweightChart address={address} ammOnly={ammOnly} onTrade={onTrade} orders={orders} />
         </Suspense>
       ) : <div ref={containerRef} className="tv-container" />}
     </div>
