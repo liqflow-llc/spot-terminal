@@ -1,6 +1,7 @@
 // Renders the link-preview image (1200x630) shown when the site is shared on X, Telegram,
-// Discord, Slack... and, with a path, the same as a 1600x900 picture to attach to a post:
-//   node scripts/make-og-image.mjs [post.png]
+// Discord, Slack... and, with a path, the same in another size: a post's picture (1600x900, the
+// default) or the GitHub repo's social preview (1280x640, uploaded by hand in the repo's settings):
+//   node scripts/make-og-image.mjs [file.png [1280x640]]
 // og-screenshot.jpg is the live site (dark, SOL/USDC, Real trades, 15m, 1240x780 at 2x).
 import fs from 'fs';
 import path from 'path';
@@ -56,5 +57,6 @@ async function render(width, height, files) {
 // og.png is what the pages point at; og-image.png replaces the old app's image at its old URL,
 // which link-preview caches may still reference.
 await render(1200, 630, ['og.png', 'og-image.png'].map(name => path.join(out, name)));
-if (process.argv[2]) await render(1600, 900, [path.resolve(process.argv[2])]);
+const [file, size = '1600x900'] = process.argv.slice(2);
+if (file) await render(...size.split('x').map(Number), [path.resolve(file)]);
 await browser.close();
