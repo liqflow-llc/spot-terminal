@@ -7,6 +7,13 @@ export const placedSize = (o) => o.size - (o.filledBefore || 0);
 /** What's left on the book. */
 export const leftOf = (o) => o.remaining ?? placedSize(o);
 
+/** How much has filled, counting before any edit. Null when that isn't known. */
+export const filledOf = (o) => {
+  if (o.status === 'claimed') return o.size;
+  if (o.filled != null) return o.filled;
+  return o.remaining != null || o.filledBefore ? Math.max(0, o.size - leftOf(o)) : null;
+};
+
 /** Still on the book, but only a sliver of it. Cancelling collects everything. */
 export const isDustLeft = (o) => o.status === 'open' && o.remaining > 0 && o.remaining / placedSize(o) <= DUST_LEFT;
 

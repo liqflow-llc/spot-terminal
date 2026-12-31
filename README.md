@@ -72,7 +72,8 @@ blockhash itself after the review (Ledger's two-step signing); nothing else in i
 - **Cancelling** also collects what's waiting in that market. **Editing** only moves the order: what it had
   filled stays in the market, still recorded as that order's (`leftWaiting`), until it's collected.
   On the book an edit is a new order, but it's shown as the same one (`orderTotals`): its amount and fills
-  include what it filled before, and it keeps its original time.
+  include what it filled before, and it keeps its original time. Open orders and the edit window show what
+  remains next to how much of the whole has filled.
 
 Until December 29, 2026 each order also signed a durable-nonce *claim* that the keeper submitted
 when it filled, so proceeds arrived by themselves. Wallets warn about durable nonces, rightly: such a

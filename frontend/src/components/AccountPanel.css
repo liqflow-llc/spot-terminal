@@ -1,9 +1,17 @@
 .ap-body { flex: 1; min-height: 0; overflow: auto; }
 .ap-empty { display: flex; align-items: center; justify-content: center; gap: 10px; height: 100%; min-height: 120px; }
 .ap-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.ap-table th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 500; text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-.ap-table td { padding: 6px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.ap-table th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 500; text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.ap-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.ap-table th:first-child, .ap-table td:first-child { padding-left: 12px; }
+.ap-table th:last-child, .ap-table td:last-child { padding-right: 12px; }
 .ap-table .r { text-align: right; }
+.ap-filled { display: block; font-size: 11px; }
+/* The buttons stay in view when the panel is too narrow for the whole row. */
+@media (min-width: 900px) {
+  .ap-table td.ap-actions { position: sticky; right: 0; background: var(--panel); }
+  .ap-table tr.other-market td.ap-actions { opacity: 1; }
+}
 .ap-table tr.other-market td { opacity: .7; }
 .ap-pair { color: inherit; }
 .ap-pair:hover { color: var(--accent); text-decoration: underline; }
@@ -17,10 +25,15 @@
 .ap-withdraw { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; font-size: 12px; }
 .status.expired { color: var(--warn); }
 .status.replacing { color: var(--accent); }
-.ap-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.ap-actions .btn + .btn { margin-left: 6px; }
 .ap-actions .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .edit-order { display: flex; flex-direction: column; gap: 10px; min-width: min(360px, 80vw); }
 .edit-order .small { font-size: 12px; margin: 0; }
+.edit-filled { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.edit-filled > div:first-child { display: flex; justify-content: space-between; gap: 12px; }
+.edit-filled-bar { height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.edit-filled-bar span { display: block; height: 100%; background: var(--ask); }
+.edit-filled-bar span.buy { background: var(--bid); }
 .ap-title-actions { display: flex; gap: 10px; align-items: center; }
 .ap-check { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; white-space: nowrap; cursor: pointer; }
 .ap-check input { accent-color: var(--accent); }

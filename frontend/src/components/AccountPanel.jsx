@@ -6,7 +6,7 @@ import { getJSON, postJSON } from '../services/api';
 import { explorerTx, isUserRejection } from '../services/signing';
 import { useSign } from '../hooks/useSign';
 import { formatAmount, formatDateTime, formatPrice } from '../utils/format';
-import { isDustLeft, isFilledCancel, isWaiting, leftOf } from '../utils/orders';
+import { filledOf, isDustLeft, isFilledCancel, isWaiting, leftOf } from '../utils/orders';
 import { reportError } from '../services/report';
 import './AccountPanel.css';
 import EditOrderModal from './EditOrderModal.jsx';
@@ -206,23 +206,25 @@ function OrdersTable({ orders, market, onCancel, onCollect, collectOn, onCollect
     <table className="ap-table">
       <thead>
         <tr>
-          <th>Time</th><th>Pair</th><th>Side</th><th className="r">Price</th><th className="r">Amount</th>
+          <th>Time</th><th>Pair</th><th>Side</th><th className="r">Price</th>
+          {onCancel ? <th className="r" title="What's left to fill">Remaining</th> : <th className="r">Amount</th>}
           <th className="r">Filled</th><th>Status</th>{onCancel && <th>Expires</th>}<th />
         </tr>
       </thead>
       <tbody>
         {orders.map(o => {
-          const filled = o.status === 'claimed' ? 1 : o.filled != null && o.size ? o.filled / o.size : o.remaining != null || o.filledBefore ? 1 - leftOf(o) / o.size : null;
+          const filled = filledOf(o);
+          const share = filled == null || !o.size ? null : `${Math.max(0, Math.min(100, filled / o.size * 100)).toFixed(1)}%`;
           const earlier = o.earlierFills?.map(f => `${formatAmount(f.size)} at ${formatPrice(f.price)}`).join(', ');
           const link = o.claimSignature || o.cancelSignature || o.placeSignature || o.signature;
           return (
             <tr key={o.id} className={o.market === market?.address ? '' : 'other-market'}>
-              <td className="num muted">{formatDateTime(o.createdAt)}</td>
+              <td className="num muted">{onCancel ? formatDateTime(o.createdAt).split(' ').map(t => <div key={t}>{t}</div>) : formatDateTime(o.createdAt)}</td>
               <td>{o.market && o.symbol ? <Link className="ap-pair" to={`/trade/${o.market}`} title={`Go to ${o.symbol}`}>{o.symbol}</Link> : o.symbol || '—'}</td>
               <td className={o.side === 'buy' ? 'bid' : 'ask'}>{o.side === 'buy' ? 'Buy' : 'Sell'}</td>
               <td className="r num">{formatPrice(o.price)}</td>
-              <td className="r num">{formatAmount(o.size)}</td>
-              <td className="r num" title={earlier ? `Includes what it ${o.side === 'buy' ? 'bought' : 'sold'} before you changed the order: ${earlier}` : undefined}>{filled == null ? '—' : `${Math.max(0, Math.min(100, filled * 100)).toFixed(1)}%`}</td>
+              <td className="r num">{formatAmount(!onCancel ? o.size : o.status === 'unclaimed' ? 0 : leftOf(o))}</td>
+              <td className="r num" title={earlier ? `Includes what it ${o.side === 'buy' ? 'bought' : 'sold'} before you changed the order: ${earlier}` : undefined}>{share == null ? '—' : onCancel ? <>{share}<span className="ap-filled muted">{formatAmount(filled)} of {formatAmount(o.size)}</span></> : share}</td>
               <td>
                 {o.status === 'trade'
                   ? <span className="status claimed" title={[o.venue === 'jupiter' && o.dexes?.length ? `Routed through ${o.dexes.join(', ')}.` : '', placedThrough(o)].filter(Boolean).join(' ')}>{tradeLabel(o)}</span>
