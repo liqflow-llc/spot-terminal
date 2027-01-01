@@ -412,8 +412,14 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
 
 // ---------- per-IP limits (each of these costs RPC credits) ----------
-// Behind Cloudflare -> nginx, the visitor is in CF-Connecting-IP (nginx passes it through).
-const clientIp = (req) => String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown');
+// Behind nginx (direct origin), nginx strips CF-* headers and sets X-Real-IP / X-Forwarded-For to $remote_addr.
+const clientIp = (req) => {
+    const xReal = req.headers['x-real-ip'];
+    if (typeof xReal === 'string' && xReal.trim()) return xReal.trim();
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+    return String(req.socket.remoteAddress || 'unknown');
+};
 const buckets = new Map(); // `${name}|${ip}` -> { count, resetAt }
 // Forget expired counters, so IPs aren't kept in memory past their window (the Privacy Policy says so).
 setInterval(() => {
