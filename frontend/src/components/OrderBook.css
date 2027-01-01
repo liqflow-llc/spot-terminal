@@ -11,8 +11,13 @@
 .ob-row.bid::before { background: var(--bid-bg); }
 .ob-row:hover { background: var(--panel-2); }
 .ob-row span { position: relative; }
-.ob-mid { display: flex; align-items: baseline; gap: 10px; padding: 6px 12px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.ob-mid { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.ob-mid-btn { display: inline-flex; align-items: baseline; gap: 5px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; text-align: left; }
+.ob-mid-btn:disabled { cursor: default; }
+.ob-mid-btn:not(:disabled):hover .ob-mid-src { color: var(--text); border-color: var(--text-2); }
+.ob-mid-src { font-size: 10px; font-weight: 600; color: var(--muted); border: 1px solid var(--border-2); border-radius: 3px; padding: 0 4px; line-height: 15px; transition: color .12s, border-color .12s; }
 .ob-last { font-size: 16px; font-weight: 600; }
+.ob-spread { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ob-empty { flex: 1; display: flex; align-items: center; justify-content: center; }
 .ob-foot { font-size: 11px; padding: 6px 12px; border-top: 1px solid var(--border); flex-shrink: 0; }
 

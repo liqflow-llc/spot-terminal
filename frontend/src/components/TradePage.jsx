@@ -13,6 +13,7 @@ import NoMarketPanel from './NoMarketPanel.jsx';
 import MarketAbout from './MarketAbout.jsx';
 import { isPairAddress, useMarketStream } from '../hooks/useMarketStream';
 import { useAccount } from '../hooks/useAccount';
+import { useReferencePrice } from '../hooks/useReferencePrice';
 import { setPageTitle } from '../pageTitle';
 import { formatPrice } from '../utils/format';
 import { BRAND } from '../brand';
@@ -26,6 +27,7 @@ export default function TradePage() {
   const wallet = publicKey?.toBase58() || null;
   const { market, book, trades, onTrade, error } = useMarketStream(address);
   const { account, refresh } = useAccount(wallet, address);
+  const reference = useReferencePrice(market?.address);
   const [pickedPrice, setPickedPrice] = useState(null);
   const [mobileTab, setMobileTab] = useState('Chart');
   const [orderAction, setOrderAction] = useState(null); // from the chart: { type: 'cancel'|'edit', order, price }
@@ -72,7 +74,7 @@ export default function TradePage() {
         </div>
         <main className={`trade-grid show-${mobileTab.toLowerCase()}`}>
           <section className="panel area-book">
-            {noMarket ? <NoMarketPanel market={market} /> : <OrderBook book={book} market={market} orders={account?.orders} onPick={pickPrice} />}
+            {noMarket ? <NoMarketPanel market={market} /> : <OrderBook book={book} market={market} reference={reference} orders={account?.orders} onPick={pickPrice} />}
           </section>
           <section className="panel area-chart">
             <ErrorBoundary name="chart">
@@ -87,7 +89,7 @@ export default function TradePage() {
             </ErrorBoundary>
           </section>
           <section className="panel area-form">
-            <OrderForm market={market} book={book} account={account} pickedPrice={pickedPrice} onPlaced={refresh} />
+            <OrderForm market={market} book={book} reference={reference} account={account} pickedPrice={pickedPrice} onPlaced={refresh} />
           </section>
           <section className="panel area-trades">
             <Trades trades={trades} market={market} address={address} wallet={wallet} orders={account?.orders} empty={noMarket ? `No ${market?.symbol || ''} order book yet, so no trades to show here. The chart shows where it trades on other Solana DEXs.` : undefined} />

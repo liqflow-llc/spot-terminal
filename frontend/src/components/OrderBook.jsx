@@ -53,10 +53,21 @@ function ownLevels(orders, market, tick) {
   return out;
 }
 
-export default function OrderBook({ book, market, orders, onPick }) {
+export default function OrderBook({ book, market, reference, orders, onPick }) {
   const bodyRef = useRef(null);
   const [rows, setRows] = useState(12);
-  const ref = book?.bestBid ?? book?.bestAsk ?? market?.last;
+  const [midSource, setMidSource] = useState('jup'); // 'jup' | 'manifest'
+  const fallbackJup = market?.base?.usdPrice > 0 && market?.quote?.usdPrice > 0
+    ? market.base.usdPrice / market.quote.usdPrice
+    : null;
+  const jupMid = reference && reference.address === market?.address ? reference.price : fallbackJup;
+  const manifestMid = book?.manifestBestBid && book?.manifestBestAsk
+    ? (book.manifestBestBid + book.manifestBestAsk) / 2
+    : (book?.bestBid && book?.bestAsk ? (book.bestBid + book.bestAsk) / 2 : market?.last);
+  const activeMidSource = midSource === 'jup' && jupMid != null ? 'jup' : 'manifest';
+  const midPrice = activeMidSource === 'jup' ? jupMid : manifestMid;
+  const canToggleMid = jupMid != null && manifestMid != null;
+  const ref = book?.bestBid ?? book?.bestAsk ?? jupMid ?? market?.last;
   const baseDecimals = priceDecimals(ref);
   const ticks = useMemo(() => {
     const t = 10 ** -baseDecimals;
@@ -157,9 +168,21 @@ export default function OrderBook({ book, market, orders, onPick }) {
           <>
             <div className="ob-side asks">{[...asks].reverse().map(l => row(l, 'ask'))}</div>
             <div className="ob-mid">
-              <span className="num ob-last">{formatPrice(market?.last, decimals)}</span>
+              <button
+                type="button"
+                className="ob-mid-btn"
+                onClick={() => canToggleMid && setMidSource(s => (s === 'jup' ? 'manifest' : 'jup'))}
+                disabled={!canToggleMid}
+                title={activeMidSource === 'jup'
+                  ? (canToggleMid ? 'Jupiter mid price — click to switch to Manifest mid' : 'Jupiter mid price')
+                  : (canToggleMid ? 'Manifest mid price — click to switch to Jupiter mid' : 'Manifest mid price')}
+                aria-label={activeMidSource === 'jup' ? 'Jupiter mid price, switch to Manifest mid' : 'Manifest mid price, switch to Jupiter mid'}
+              >
+                <span className="num ob-last">{formatPrice(midPrice, activeMidSource === 'jup' ? undefined : decimals)}</span>
+                {midPrice != null && <span className="ob-mid-src">{activeMidSource === 'jup' ? 'JUP' : 'Manifest'}</span>}
+              </button>
               {spread != null && (
-                <span className="muted num">Spread {formatPrice(spread, decimals)} ({((spread / book.bestAsk) * 100).toFixed(3)}%)</span>
+                <span className="muted num ob-spread">Spread {formatPrice(spread, decimals)} ({((spread / book.bestAsk) * 100).toFixed(3)}%)</span>
               )}
             </div>
             <div className="ob-side bids">{bids.map(l => row(l, 'bid'))}</div>

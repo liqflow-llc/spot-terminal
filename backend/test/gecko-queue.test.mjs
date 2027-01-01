@@ -29,5 +29,11 @@ assert.ok(at('chart').length >= 35, 'the charts all ran');
 
 // Never closer together than the free limit allows.
 for (let i = 1; i < ran.length; i++) assert.ok(ran[i].at - ran[i - 1].at >= 12_000, 'one call per 12s');
+
+// HTTP 401 (public API >180-day OHLCV limit) resolves null rather than failing the chart.
+globalThis.fetch = async (url) => { ran.push({ url, at: Date.now() }); return { ok: false, status: 401, json: async () => ({}) }; };
+const p401 = geckoFetch('too-old');
+await pass(15);
+assert.equal(await p401, null, '401 resolves null');
 console.log('gecko queue: ok');
 process.exit(0);

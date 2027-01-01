@@ -24,6 +24,7 @@ export class Ledger {
         this.file = file;
         this.entries = [];
         this.keys = new Set();
+        this.onAdd = null;
         try {
             this.entries = JSON.parse(fs.readFileSync(file, 'utf8')).entries || [];
         } catch { /* first run */ }
@@ -51,6 +52,7 @@ export class Ledger {
         this.keys.add(key);
         this.save();
         log.info('ledger', kind, { wallet: `${wallet.slice(0, 4)}…${wallet.slice(-4)}`, moves: clean.length, trade: !!rest.trade });
+        this.onAdd?.(entry);
         return entry;
     }
 
@@ -81,6 +83,7 @@ export function recordFill({ ledger, store, order, filledAtoms, quoteAtoms = nul
             baseAtoms: delta.toString(), quoteAtoms: quote.toString(),
             // The average price of this fill (the order's own price unless it crossed on arrival).
             price: quoteAtoms != null ? (Number(quote) / 10 ** order.quoteDecimals) / (Number(delta) / 10 ** order.baseDecimals) : order.price,
+            ...(quoteAtoms != null ? { taker: true } : {}),
         },
     });
 }

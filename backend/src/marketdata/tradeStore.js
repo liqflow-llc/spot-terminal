@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
 import { config } from '../config.js';
-import { geckoFetch } from './gecko.js';
+import { GT_MAX_AGE_S, geckoFetch } from './gecko.js';
 import { log, short } from '../log.js';
 
 const MAX_TRADES = 300;
@@ -18,9 +18,12 @@ const BACKFILL_RETRY_MS = 5 * 60 * 1000;
 // We notice a fill up to a minute after it happened (the scan interval), so a backfilled trade this
 // close before our first own one may be the same trade.
 const SAME_TRADE_MS = 65_000;
+const LEDGER_WINDOW_MS = 70_000; // matches matchFills.js: a fill is noticed up to a minute after it landed
+const LEDGER_SKEW_MS = 5_000;
+const near = (a, b, share) => Math.abs(a - b) <= share * Math.max(a, b) + 1e-9;
 const GT_API = 'https://api.geckoterminal.com/api/v2/networks/solana/pools';
 const GT_CACHE_MS = 5 * 60 * 1000;
-const GECKO_WAIT_MS = 3000;
+const GECKO_WAIT_MS = 20_000;
 
 // TradingView resolution -> [GeckoTerminal timeframe, aggregate, seconds]
 export const RESOLUTIONS = {
@@ -30,16 +33,21 @@ export const RESOLUTIONS = {
 export const SUPPORTED_RESOLUTIONS = Object.keys(RESOLUTIONS);
 
 export class TradeStore extends EventEmitter {
-    /** @param minQuote (market) => smallest trade, in quote tokens, worth recording */
-    constructor(markets, minQuote = () => 0) {
+    /**
+     * @param minQuote (market) => smallest trade, in quote tokens, worth listing in Market trades
+     * @param minCandleQuote (market) => smallest trade worth putting into candles / 24h stats
+     */
+    constructor(markets, minQuote = () => 0, minCandleQuote = minQuote) {
         super();
         this.markets = markets; // ManifestMarkets, for decimals
         this.minQuote = minQuote;
+        this.minCandleQuote = minCandleQuote;
         this.trades = new Map();  // market -> newest-first trades
         this.candles = new Map(); // market -> Map(minuteStartSec -> [o, h, l, c, vBase])
         this.savedLast = new Map(); // market -> last price before this server started
         this.backfilledAt = new Map(); // market -> when GeckoTerminal's trades were asked for (Infinity: have them)
         this.gtCache = new Map();
+        this.gtInflight = new Map();
         this.load();
         setInterval(() => this.save(), SAVE_EVERY_MS).unref();
     }
@@ -47,20 +55,24 @@ export class TradeStore extends EventEmitter {
     /** A trade inferred from market snapshots: { price, size, quote, side } (taker side). */
     addTrade(market, { price, size, quote, side }, time = Date.now()) {
         if (!this.markets.summary(market) || !(price > 0) || !(size > 0)) return;
-        // Dust fills (fractions of a cent hitting stale orders far from the market) would put
-        // absurd wicks on the chart and the 24h high/low.
         if (quote < this.minQuote(market)) return;
-        const fill = { market, time };
         const trade = { time, price, size, side };
 
-        let list = this.trades.get(fill.market);
-        if (!list) this.trades.set(fill.market, (list = []));
+        let list = this.trades.get(market);
+        if (!list) this.trades.set(market, (list = []));
         list.unshift(trade);
         if (list.length > MAX_TRADES) list.length = MAX_TRADES;
 
-        const minute = Math.floor(fill.time / 60000) * 60;
-        let series = this.candles.get(fill.market);
-        if (!series) this.candles.set(fill.market, (series = new Map()));
+        // Dust fills (under minCandleQuote) still show in Market trades, but stay out of candles
+        // and 24h high/low so tiny fills hitting stale orders never draw wicks on the chart.
+        if (quote >= this.minCandleQuote(market)) this.addCandle(market, time, price, size);
+        this.emit('trade', market, trade);
+    }
+
+    addCandle(market, time, price, size) {
+        const minute = Math.floor(time / 60000) * 60;
+        let series = this.candles.get(market);
+        if (!series) this.candles.set(market, (series = new Map()));
         const c = series.get(minute);
         if (c) {
             c[1] = Math.max(c[1], price);
@@ -70,7 +82,95 @@ export class TradeStore extends EventEmitter {
         } else {
             series.set(minute, [price, price, price, price, size]);
         }
-        this.emit('trade', fill.market, trade);
+    }
+
+    /** Convert a ledger fill entry for `s` to a taker-oriented trade, or null if not applicable. */
+    ledgerFillToTrade(entry, s) {
+        const t = entry?.trade;
+        if (!t || entry.external || entry.kind !== 'fill') return null;
+        if (t.baseMint !== s.baseMint || t.quoteMint !== s.quoteMint) return null;
+        const size = Number(t.baseAtoms) / 10 ** s.baseDecimals;
+        const quote = Number(t.quoteAtoms) / 10 ** s.quoteDecimals;
+        const price = Number(t.price);
+        if (!(price > 0) || !(size > 0) || !(quote > 0)) return null;
+        // Resting fills record the maker's side; Market trades show the taker's side.
+        const side = t.taker ? t.side : (t.side === 'buy' ? 'sell' : 'buy');
+        return { time: entry.at, price, size, quote, side };
+    }
+
+    /**
+     * Reconcile fills recorded in our order ledger that aren't already in Market trades (e.g.
+     * fills that happened when a wide-spread book wasn't inferred, or orders placed and filled
+     * completely between two snapshots). Deduplicates against existing single, multi-trade, and
+     * shared fills without double-counting.
+     */
+    importLedgerFills(entries) {
+        const byMarket = new Map();
+        for (const e of entries || []) {
+            if (!e?.market || !e.trade || e.external || e.kind !== 'fill') continue;
+            if (!byMarket.has(e.market)) byMarket.set(e.market, []);
+            byMarket.get(e.market).push(e);
+        }
+        const candleCutoff = Date.now() - KEEP_MINUTES * 60 * 1000;
+        let totalAdded = 0;
+        for (const [market, rows] of byMarket) {
+            const s = this.markets.summary(market);
+            if (!s) continue;
+            const minQ = this.minQuote(market);
+            const minCandle = this.minCandleQuote(market);
+            const list = this.trades.get(market) || [];
+            const oldestKept = list.length >= MAX_TRADES ? list.at(-1).time : -Infinity;
+            // Mutable pool of existing trades' uncovered sizes so equal fills aren't matched twice.
+            const pool = list.map(t => ({ ...t, rem: t.size }));
+            const added = [];
+            for (const entry of [...rows].sort((a, b) => a.at - b.at)) {
+                const f = this.ledgerFillToTrade(entry, s);
+                if (!f || f.quote < minQ || f.time < oldestKept) continue;
+                const cands = pool.filter(t => t.side === f.side && near(t.price, f.price, 1e-5)
+                    && t.time > f.time - LEDGER_WINDOW_MS && t.time <= f.time + LEDGER_SKEW_MS && t.rem > 0);
+                const covered = cands.reduce((sum, t) => sum + t.rem, 0);
+                if (covered >= f.size * (1 - 1e-6)) {
+                    let need = f.size;
+                    for (const t of cands.sort((a, b) => b.time - a.time)) {
+                        const take = Math.min(t.rem, need);
+                        t.rem -= take;
+                        need -= take;
+                        if (need <= 1e-9) break;
+                    }
+                    continue;
+                }
+                const trade = { time: f.time, price: f.price, size: f.size, side: f.side };
+                added.push(trade);
+                if (f.quote >= minCandle && f.time >= candleCutoff) this.addCandle(market, f.time, f.price, f.size);
+            }
+            if (!added.length) continue;
+            this.trades.set(market, [...list, ...added].sort((a, b) => b.time - a.time).slice(0, MAX_TRADES));
+            totalAdded += added.length;
+        }
+        if (totalAdded) {
+            log.info('trades', 'ledger_fills_imported', { trades: totalAdded });
+            this.save();
+        }
+        return totalAdded;
+    }
+
+    /**
+     * Record a live fill of a SpotTerminal resting order if `inferFills` didn't already see it
+     * (e.g. an order placed and filled completely between two snapshots).
+     */
+    recordOwnFill(entry) {
+        if (!entry?.market || !entry.trade || entry.trade.taker) return;
+        const s = this.markets.summary(entry.market);
+        if (!s) return;
+        const f = this.ledgerFillToTrade(entry, s);
+        if (!f || f.quote < this.minQuote(entry.market)) return;
+        const list = this.trades.get(entry.market) || [];
+        const covered = list
+            .filter(t => t.side === f.side && near(t.price, f.price, 1e-5)
+                && t.time > f.time - LEDGER_WINDOW_MS && t.time <= f.time + LEDGER_SKEW_MS)
+            .reduce((sum, t) => sum + t.size, 0);
+        if (covered >= f.size * (1 - 1e-6)) return;
+        this.addTrade(entry.market, f, f.time);
     }
 
     recentTrades(market, limit = 50) {
@@ -115,7 +215,9 @@ export class TradeStore extends EventEmitter {
     /** Last trade price and 24h stats from our own data (null fields when we have none). */
     stats(market) {
         const series = this.candles.get(market);
-        const last = this.trades.get(market)?.[0]?.price ?? this.savedLast.get(market) ?? null;
+        const minCandle = this.minCandleQuote(market);
+        const list = this.trades.get(market);
+        const last = list?.find(t => t.price * t.size >= minCandle)?.price ?? list?.[0]?.price ?? this.savedLast.get(market) ?? null;
         if (!series) return { last, open24h: null, high24h: null, low24h: null, volume24hBase: null, coverageHours: 0 };
         const since = Date.now() / 1000 - 86400;
         let open = null, high = -Infinity, low = Infinity, vol = 0, firstTs = Infinity;
@@ -140,24 +242,26 @@ export class TradeStore extends EventEmitter {
     // ---------- candles for the chart ----------
 
     /** Bars ({ time: ms, open, high, low, close, volume }) for [from, to) seconds, oldest first. */
-    async bars(market, resolution, from, to) {
+    async bars(market, resolution, from, to, { countBack = 0, priority = 'high', waitMs = GECKO_WAIT_MS } = {}) {
         const spec = RESOLUTIONS[resolution];
         if (!spec) throw new Error(`Unsupported resolution ${resolution}`);
         const [, , seconds] = spec;
-        const own = this.ownBars(market, seconds, from, to);
+        const own = this.ownBars(market, seconds, countBack ? 0 : from, to);
         const ownStart = own.length ? own[0].time / 1000 : Infinity;
         // Use GeckoTerminal only for the period before our own data begins.
         let history = [];
-        if (from < ownStart) {
-            // GeckoTerminal is queued and rate limited (~5 calls a minute), so don't hold
-            // the chart hostage: answer with our own bars if it's slow. The fetch carries on and is
-            // cached, so the next load of this chart gets the history.
-            const fetching = this.geckoBars(market, resolution, Math.min(to, ownStart));
+        if (from < ownStart || (countBack > own.length && ownStart > 0)) {
+            const before = Math.min(to, ownStart);
+            const fetching = this.geckoBars(market, resolution, before, priority);
             fetching.catch(err => log.warn('gecko', 'ohlcv_failed', { market: short(market), msg: err.message }));
-            const bars = await Promise.race([fetching.catch(() => []), new Promise(r => setTimeout(r, GECKO_WAIT_MS, null))]);
-            if (bars) history = bars.filter(b => b.time / 1000 >= from && b.time / 1000 < Math.min(to, ownStart));
+            const bars = Number.isFinite(waitMs)
+                ? await Promise.race([fetching.catch(() => []), new Promise(r => setTimeout(r, waitMs, null))])
+                : await fetching.catch(() => []);
+            if (bars) history = bars.filter(b => b.time / 1000 < before);
         }
-        return [...history, ...own];
+        const upTo = [...history, ...own].filter(b => b.time / 1000 < to);
+        const inRange = upTo.filter(b => b.time / 1000 >= from);
+        return countBack > inRange.length ? upTo.slice(-countBack) : inRange;
     }
 
     ownBars(market, seconds, from, to) {
@@ -180,23 +284,30 @@ export class TradeStore extends EventEmitter {
         return [...buckets.values()];
     }
 
-    async geckoBars(market, resolution, before) {
+    async geckoBars(market, resolution, before, priority = 'high') {
         const [timeframe, aggregate] = RESOLUTIONS[resolution];
         const s = this.markets.summary(market);
-        if (!s) return [];
+        if (!s || before < Date.now() / 1000 - GT_MAX_AGE_S) return [];
+        const clamped = Math.min(before, Math.floor(Date.now() / 1000) + 60);
         // Cache by market+resolution and a coarse "before" bucket so scrolling back reuses pages.
-        const bucket = Math.floor(before / 3600);
+        const bucket = Math.floor(clamped / 3600);
         const key = `${market}|${resolution}|${bucket}`;
         const hit = this.gtCache.get(key);
         if (hit && Date.now() - hit.at < GT_CACHE_MS) return hit.bars;
+        const inflight = this.gtInflight.get(key);
+        if (inflight) return inflight;
 
-        const url = `${GT_API}/${market}/ohlcv/${timeframe}?aggregate=${aggregate}&before_timestamp=${Math.floor(before)}&limit=1000&currency=token&token=${s.baseMint}`;
-        const json = await geckoFetch(url);
-        const bars = (json?.data?.attributes?.ohlcv_list || [])
-            .map(([t, o, h, l, c, v]) => ({ time: t * 1000, open: +o, high: +h, low: +l, close: +c, volume: +v }))
-            .sort((a, b) => a.time - b.time);
-        this.gtCache.set(key, { at: Date.now(), bars });
-        return bars;
+        const url = `${GT_API}/${market}/ohlcv/${timeframe}?aggregate=${aggregate}&before_timestamp=${Math.floor(clamped)}&limit=1000&currency=token&token=${s.baseMint}`;
+        const job = geckoFetch(url, { priority }).then((json) => {
+            const bars = (json?.data?.attributes?.ohlcv_list || [])
+                .map(([t, o, h, l, c, v]) => ({ time: t * 1000, open: +o, high: +h, low: +l, close: +c, volume: +v }))
+                .sort((a, b) => a.time - b.time);
+            this.gtCache.set(key, { at: Date.now(), bars });
+            if (this.gtCache.size > 2000) this.gtCache.delete(this.gtCache.keys().next().value);
+            return bars;
+        }).finally(() => this.gtInflight.delete(key));
+        this.gtInflight.set(key, job);
+        return job;
     }
 
     // ---------- persistence ----------

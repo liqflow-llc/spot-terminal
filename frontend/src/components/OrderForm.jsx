@@ -6,7 +6,7 @@ import Modal from './Modal.jsx';
 import MarketOrder from './MarketOrder.jsx';
 import { NoMarketNotice } from './NoMarketPanel.jsx';
 import { useToast } from './Toasts.jsx';
-import { getJSON, postJSON } from '../services/api';
+import { postJSON } from '../services/api';
 import { explorerTx, isUserRejection } from '../services/signing';
 import { useSign } from '../hooks/useSign';
 import { formatAmount, formatPrice, priceDecimals, toInputString, toInputStringDown } from '../utils/format';
@@ -23,7 +23,6 @@ const PERCENTS = [25, 50, 75, 100];
 // Matches PRICE_WARN_DEVIATION on the backend, which refuses such orders without consent.
 const WARN_DEVIATION = 0.05;
 const SLOW_FILL_DEVIATION = 0.2;
-const REFERENCE_REFRESH_MS = 30_000;
 const EXPIRIES = [['Never (until cancelled)', ''], ['1 hour', 3600], ['1 day', 86400], ['7 days', 604800], ['30 days', 2592000]];
 
 /** How much worse than the market an order is on the side that loses money (negative = safe side). */
@@ -32,7 +31,7 @@ function adverseDeviation(side, price, reference) {
   return side === 'buy' ? price / reference - 1 : 1 - price / reference;
 }
 
-export default function OrderForm({ market, book, account, pickedPrice, onPlaced }) {
+export default function OrderForm({ market, book, reference, account, pickedPrice, onPlaced }) {
   const { publicKey } = useWallet();
   const sign = useSign();
   const { setVisible } = useWalletModal();
@@ -45,7 +44,6 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
   const [expiry, setExpiry] = useState(''); // seconds, '' = good till cancelled
   const [busy, setBusy] = useState(null);
   const [riskPrompt, setRiskPrompt] = useState(null);
-  const [reference, setReference] = useState(null); // { price, address }
   const seededFor = useRef(null);
   const priceTouched = useRef(false);
 
@@ -88,20 +86,6 @@ export default function OrderForm({ market, book, account, pickedPrice, onPlaced
     setPrice(toInputString(pickedPrice.price, pDecimals + 2));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pickedPrice]);
-
-  // Market price from Jupiter (aggregated across all Solana venues): Manifest books alone are
-  // often too thin to say what the market price is.
-  useEffect(() => {
-    if (!market?.address) return undefined;
-    let live = true;
-    const load = () => getJSON(`/api/markets/${market.address}/reference`)
-      .then(r => live && setReference({ price: r.price, address: market.address }))
-      .catch(() => {});
-    setReference(null);
-    load();
-    const t = setInterval(load, REFERENCE_REFRESH_MS);
-    return () => { live = false; clearInterval(t); };
-  }, [market?.address]);
 
   const referenceFor = (address) => (reference && reference.address === address ? reference.price : null);
   const p = Number(price), a = Number(amount);

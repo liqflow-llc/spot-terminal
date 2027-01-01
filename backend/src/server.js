@@ -36,11 +36,13 @@ const archer = new ArcherVenue();
 // Every open market stream listens to these; the default warning at 10 listeners would misfire.
 markets.setMaxListeners(0);
 archer.setMaxListeners(0);
-const MIN_TRADE_USD = 0.5;
-const trades = new TradeStore(markets, (market) => {
+const MIN_TRADE_USD = 0.01;
+const MIN_CANDLE_USD = 0.5;
+const quoteFloor = (usd) => (market) => {
     const quoteUsd = registry.cachedPrice(markets.summary(market)?.quoteMint);
-    return quoteUsd ? MIN_TRADE_USD / quoteUsd : 0;
-});
+    return quoteUsd ? usd / quoteUsd : 0;
+};
+const trades = new TradeStore(markets, quoteFloor(MIN_TRADE_USD), quoteFloor(MIN_CANDLE_USD));
 trades.setMaxListeners(0);
 // A restart (a deploy) keeps the trades of the minutes since the last save.
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { trades.save(); process.exit(0); });
@@ -178,6 +180,7 @@ const realChart = new RealChart({
 });
 realChart.start();
 const ledger = new Ledger(); // what moved into / out of SpotTerminal, for the tax exports
+ledger.onAdd = (entry) => trades.recordOwnFill(entry);
 const orders = new OrderService({
     markets, store: orderStore, keeperPubkey: keeperKeypair.publicKey, referencePrice, ledger, resolveMarket,
     jupiter: (path, init) => registry.jupFetch(path, init),
@@ -256,6 +259,7 @@ markets.on('fills', (address, fills) => {
 });
 
 await markets.startScanning();
+trades.importLedgerFills(ledger.entries);
 // Token metadata for everything listed on Manifest (cached on disk after the first run).
 registry.ensure([...new Set(markets.allSummaries().flatMap(s => [s.baseMint, s.quoteMint]))])
     .catch(err => log.warn('tokens', 'resolve_failed', { msg: err.message }));
@@ -278,7 +282,8 @@ function hiLo(address, st) {
     if (!hit || Date.now() - hit.at > maxAge) {
         hiLoCache.set(address, { ...(hit || {}), at: Date.now() });
         const now = Math.floor(Date.now() / 1000);
-        trades.bars(address, '60', now - 86400, now + 3600).then(bars => {
+        // Low priority so background 24h high/low refreshes never delay a visitor's chart.
+        trades.bars(address, '60', now - 86400, now + 3600, { priority: 'low', waitMs: Infinity }).then(bars => {
             if (!bars.length) return;
             hiLoCache.set(address, {
                 high: Math.max(...bars.map(b => b.high)),
@@ -661,8 +666,9 @@ app.get('/api/markets/:address/orders-at', rateLimit('orders-at', 60, 60_000), (
 app.get('/api/markets/:address/candles', rateLimit('candles', 60, 60_000), async (req, res) => {
     if (!requireMarket(req, res)) return;
     const { resolution, from, to } = req.query;
+    const countBack = Math.min(1000, Math.max(0, Number(req.query.countBack) || 0));
     try {
-        res.json({ bars: await trades.bars(req.params.address, resolution, Number(from), Number(to)) });
+        res.json({ bars: await trades.bars(req.params.address, resolution, Number(from), Number(to), { countBack }) });
     } catch (err) {
         res.status(400).json({ error: err.message });
     }

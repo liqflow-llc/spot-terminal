@@ -13,6 +13,9 @@ const COOLDOWN_MS = 20_000;
 const LOW_AFTER_HIGH_MS = 60_000;
 const LOW_MAX_WAIT_MS = 120_000;
 const MAX_RETRIES = 3;
+// GeckoTerminal's public OHLCV API only serves the last ~180 days (returns HTTP 401 beyond that).
+// Short-circuit requests well past the window so we don't burn queue slots on guaranteed empties.
+export const GT_MAX_AGE_S = 186 * 86400;
 const queues = { high: [], low: [] };
 let last = 0;
 let lastHigh = 0;
@@ -45,7 +48,8 @@ async function pump() {
                     queues[job.queue].unshift(job);
                     continue;
                 }
-                if (res.status === 404) job.resolve(null);
+                // 404 (unknown pool) and 401 (public API >180-day OHLCV limit) simply mean no data here.
+                if (res.status === 404 || res.status === 401) job.resolve(null);
                 else if (!res.ok) job.reject(new Error(`GeckoTerminal HTTP ${res.status}`));
                 else job.resolve(await res.json());
             } catch (err) {

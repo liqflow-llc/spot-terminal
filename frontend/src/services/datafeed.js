@@ -98,8 +98,9 @@ export function createDatafeed(subscribeTrades) {
       const { from, to, firstDataRequest, countBack } = periodParams;
       try {
         const { address, amm, real } = parseTicker(symbolInfo.ticker);
-        // countBack (all-DEX and real-trades charts): a quiet pool's last candles may be weeks before `from`.
-        const { bars } = await getJSON(`/api/markets/${address}/${amm || real ? `${real ? 'real' : 'amm'}-candles?countBack=${countBack || 0}&` : 'candles?'}resolution=${resolution}&from=${from}&to=${to}`);
+        // countBack: a quiet market or pool's last candles may be days or weeks before `from`.
+        const endpoint = real ? 'real-candles' : amm ? 'amm-candles' : 'candles';
+        const { bars } = await getJSON(`/api/markets/${address}/${endpoint}?countBack=${countBack || 0}&resolution=${resolution}&from=${from}&to=${to}`);
         if (firstDataRequest && bars.length) lastBars.set(`${symbolInfo.ticker}|${resolution}`, { ...bars.at(-1) });
         onResult(bars, { noData: bars.length === 0 });
       } catch (err) {

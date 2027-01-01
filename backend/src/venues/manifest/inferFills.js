@@ -15,7 +15,7 @@
 // counts in the 24h figure, which comes from the counter.
 
 const VOLUME_TOLERANCE = 1.02; // rounding in Manifest's quote accounting
-const MAX_DISTANCE_FROM_MID = 0.5; // fills further than this from the previous mid are not believed
+const MAX_DISTANCE_FROM_TOUCH = 0.5; // vanished orders further than this behind their side's touch are not believed
 
 /** @returns {{ price: number, size: number, quote: number, side: 'buy'|'sell' }[]} taker side */
 export function inferFills(prev, next) {
@@ -65,6 +65,10 @@ export function inferFills(prev, next) {
         const limit = residual * VOLUME_TOLERANCE + 1;
         let used = 0;
         for (const v of vanished) {
+            // Last line of defence against a mis-attributed cancel: vanished orders far behind
+            // their side's touch are noise. Partial fills above are exact (Manifest has no
+            // reduce-order instruction) and are never filtered.
+            if (distance(v) > MAX_DISTANCE_FROM_TOUCH) break;
             const quote = v.o.tokenPrice * v.o.numBaseTokens * quoteScale;
             if (used + quote > limit) continue;
             used += quote;
@@ -72,10 +76,7 @@ export function inferFills(prev, next) {
             if (used >= residual) break;
         }
     }
-    // Last line of defence against a mis-attributed cancel: trades far from the market are noise.
-    const bestBid = prev.bestBidPrice(), bestAsk = prev.bestAskPrice();
-    const mid = bestBid && bestAsk ? (bestBid + bestAsk) / 2 : null;
-    return mid ? fills.filter(f => Math.abs(f.price / mid - 1) <= MAX_DISTANCE_FROM_MID) : fills;
+    return fills;
 }
 
 function fill(price, size, makerIsBid) {

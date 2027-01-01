@@ -12,7 +12,7 @@
 //
 // GeckoTerminal's free API allows only a few calls a minute (gecko.js queues them), so the pool
 // list comes from DexScreener (300/minute) and only the candles from GeckoTerminal.
-import { geckoFetch } from './gecko.js';
+import { GT_MAX_AGE_S, geckoFetch } from './gecko.js';
 import { RESOLUTIONS } from './tradeStore.js';
 import { log } from '../log.js';
 
@@ -44,6 +44,7 @@ export class AmmChart {
         this.pools = new Map();   // token mint -> { at, pools }
         this.cache = new Map();   // url -> { at, bars }
         this.inflight = new Map(); // key -> promise, so a chart's parallel requests share one lookup
+        this.jupiterMarkets = new Set(); // markets Jupiter has candles for (so empty scrollback stays on Jupiter)
     }
 
     /** Runs `fn` once for concurrent callers asking for the same `key`. */
@@ -149,6 +150,7 @@ export class AmmChart {
     async ohlcv(pool, token, currency, resolution, before) {
         const [timeframe, aggregate] = RESOLUTIONS[resolution] || [];
         if (!timeframe) throw new Error('Unsupported resolution');
+        if (before < Date.now() / 1000 - GT_MAX_AGE_S) return [];
         const url = `${GT}/pools/${pool}/ohlcv/${timeframe}?aggregate=${aggregate}&before_timestamp=${Math.floor(before)}&limit=1000&currency=${currency}&token=${token}`;
         const hit = this.cache.get(url);
         const recent = Date.now() / 1000 - before < 3600;
@@ -203,7 +205,14 @@ export class AmmChart {
         if (s && !(this.jupiterDownUntil > Date.now())) {
             try {
                 const bars = await this.jupiterBars(s, resolution, from, to, countBack);
-                if (bars?.length) return { bars: this.window(bars, from, to, countBack), source: { via: 'jupiter' } };
+                if (bars?.length) {
+                    this.jupiterMarkets.add(market);
+                    if (this.jupiterMarkets.size > 2000) this.jupiterMarkets.delete(this.jupiterMarkets.values().next().value);
+                    return { bars: this.window(bars, from, to, countBack), source: { via: 'jupiter' } };
+                }
+                // Jupiter returned [] cleanly for a market it covers (e.g. paging before token launch):
+                // there are simply no older candles — don't fall through to rate-limited GeckoTerminal.
+                if (bars && this.jupiterMarkets.has(market)) return { bars: [], source: { via: 'jupiter' } };
             } catch (err) {
                 this.jupiterDownUntil = Date.now() + JUP_DOWN_MS;
                 log.warn('amm-chart', 'jupiter_failed', { market: market.slice(0, 6), msg: err.message, note: 'GeckoTerminal for 5 minutes' });
